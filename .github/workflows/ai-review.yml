@@ -1,0 +1,52 @@
+name: AI review
+
+# Reviews pull requests with a free OpenRouter model. The review is advisory: the CI workflow decides
+# whether a change may merge. Needs the OPENROUTER_API_KEY secret. Optional repository variables:
+# REVIEW_MODELS (comma-separated, tried in order) and REVIEW_ALLOW_PAID ("true" permits paid models).
+#
+# This repository is public. Never switch to pull_request_target and never allow forks here: either
+# would expose the key to code written by strangers.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request to review
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: ai-review-${{ github.event.pull_request.number || inputs.pr_number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    name: AI review
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor == github.repository_owner &&
+      !github.event.pull_request.draft)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - run: node scripts/pr-review/review.mjs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+          REVIEW_MODELS: ${{ vars.REVIEW_MODELS }}
+          REVIEW_ALLOW_PAID: ${{ vars.REVIEW_ALLOW_PAID }}
