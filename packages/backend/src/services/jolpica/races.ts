@@ -5,6 +5,7 @@ import type {
   QualifyingResultEntry,
 } from '../../types/f1';
 import { cache } from '../cache';
+import { registerRaceCalendar } from '../../utils/season';
 import {
   TTL,
   getCurrentSeason,
@@ -69,10 +70,12 @@ export async function getRaceSchedule(season: string | number): Promise<Race[]> 
   const s = String(season) === 'current' ? getCurrentSeason() : String(season);
   const ttl = s === getCurrentSeason() ? TTL.SCHEDULE_CURRENT : TTL.SCHEDULE_PAST;
 
-  return cachedFetch(`f1:schedule:${s}`, ttl, async () => {
+  const races = await cachedFetch(`f1:schedule:${s}`, ttl, async () => {
     const data = await jolpicaFetch<JolpicaRacesResponse>(`/${s}`);
     return data.MRData.RaceTable.Races;
   });
+  registerRaceCalendar(s, races ?? []);
+  return races;
 }
 
 // ── Race Result / Detail ─────────────────────────────────────────────────────
@@ -137,11 +140,16 @@ export async function getRaceResult(
 // ── Next Race ────────────────────────────────────────────────────────────────
 
 export async function getNextRace(bypassCache = false): Promise<Race | null> {
-  if (bypassCache) {
-    await cache.del('f1:next-race').catch(() => {});
-  }
-  return cachedFetch('f1:next-race', getNextRaceTTL(), async () => {
+  const fetchNextRace = async (): Promise<Race | null> => {
     const data = await jolpicaFetch<JolpicaRacesResponse>('/current/next');
     return data.MRData.RaceTable.Races[0] ?? null;
-  });
+  };
+
+  if (bypassCache) {
+    // Replace the cached race only once a new one has arrived, so an outage does not lose it
+    const race = await fetchNextRace();
+    if (race) await cache.set('f1:next-race', race, getNextRaceTTL());
+    return race;
+  }
+  return cachedFetch('f1:next-race', getNextRaceTTL(), fetchNextRace);
 }

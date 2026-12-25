@@ -3,8 +3,14 @@ import { CACHE_TTL, CACHE_LOCK } from '../constants';
 import { getCurrentSeason, isRaceWeekend } from '../utils/season';
 import { getNextRace, getRaceSchedule } from './jolpica/races';
 import { getEnrichedDriverStandings, getEnrichedConstructorStandings } from '../routes/standings';
-import { getRaceSessionData } from './openf1';
 import { enrichRaceWithScheduleOverrides } from './schedule-detector';
+
+/**
+ * At 120s a race weekend costs about 7,300 Redis commands a day (counted in redis-cache.test.ts),
+ * which leaves most of the 500k monthly free tier for visitors.
+ */
+const RACE_WEEKEND_INTERVAL_MS = 120_000;
+const MIDWEEK_INTERVAL_MS = 180_000;
 
 /**
  * Autonomous Background Cache Refresher Service.
@@ -14,6 +20,9 @@ import { enrichRaceWithScheduleOverrides } from './schedule-detector';
  * API routes fresh in Redis/Memory before users ever request them, eliminating
  * cold-start latency (0ms latency for end users) and protecting OpenF1 / Jolpica
  * from thundering herd spikes.
+ *
+ * Only small payloads belong here. Full race telemetry is megabytes of JSON per round and is
+ * cached on demand instead, because every read and write counts towards the Redis quota.
  */
 class CacheRefresherService {
   private timer: NodeJS.Timeout | null = null;
@@ -61,8 +70,7 @@ class CacheRefresherService {
       );
     } finally {
       if (this.isRunning) {
-        // Dynamic interval: 35s during race weekends (live action), 180s mid-week
-        const intervalMs = isRaceWeekend() ? 35_000 : 180_000;
+        const intervalMs = isRaceWeekend() ? RACE_WEEKEND_INTERVAL_MS : MIDWEEK_INTERVAL_MS;
         this.timer = setTimeout(() => {
           void this.tick();
         }, intervalMs);
@@ -166,55 +174,6 @@ class CacheRefresherService {
           '[CacheRefresher] Failed warming season schedule:',
           err instanceof Error ? err.message : err
         );
-      }
-
-      // 5. Prewarm OpenF1 telemetry during race weekends (both upcoming and most recently completed round)
-      if (isRaceWeekend()) {
-        try {
-          const nextRace = await getNextRace().catch(() => null);
-          const upcomingSeason = nextRace?.season ?? currentSeason;
-          const upcomingRound = nextRace?.round;
-
-          // Warm upcoming round
-          if (upcomingRound) {
-            await cache.swr(
-              `f1:swr:openf1:race:${upcomingSeason}:${upcomingRound}`,
-              () => getRaceSessionData(upcomingSeason, upcomingRound),
-              {
-                softTtlSeconds: CACHE_TTL.ONE_MINUTE,
-                hardTtlSeconds: CACHE_TTL.ONE_DAY,
-                shouldCache: (data) => Boolean(data?.isComplete),
-              }
-            ).catch(() => {});
-          }
-
-          // Also identify and prewarm most recently completed round from schedule (not assuming round - 1)
-          const schedule = await getRaceSchedule(currentSeason).catch(() => []);
-          const now = new Date();
-          const completedRaces = schedule.filter((r) => {
-            const raceTime = r.time ? new Date(`${r.date}T${r.time}`) : new Date(`${r.date}T15:00:00Z`);
-            return raceTime.getTime() < now.getTime();
-          });
-
-          const lastCompleted = completedRaces[completedRaces.length - 1];
-          if (lastCompleted && lastCompleted.round !== upcomingRound) {
-            const completedSeason = lastCompleted.season ?? currentSeason;
-            await cache.swr(
-              `f1:swr:openf1:race:${completedSeason}:${lastCompleted.round}`,
-              () => getRaceSessionData(completedSeason, lastCompleted.round),
-              {
-                softTtlSeconds: CACHE_TTL.ONE_MINUTE,
-                hardTtlSeconds: CACHE_TTL.ONE_DAY,
-                shouldCache: (data) => Boolean(data?.isComplete),
-              }
-            ).catch(() => {});
-          }
-        } catch (err) {
-          console.warn(
-            '[CacheRefresher] Failed warming race weekend telemetry:',
-            err instanceof Error ? err.message : err
-          );
-        }
       }
     } finally {
       this.isRefreshing = false;

@@ -1,5 +1,5 @@
 import { Redis } from '@upstash/redis';
-import { CACHE_LOCK } from '../constants/cache';
+import { CACHE_LOCK, CACHE_MEMORY } from '../constants/cache';
 
 /**
  * Cache entry with optional Soft and Hard TTL for Stale-While-Revalidate (SWR) support.
@@ -290,11 +290,22 @@ abstract class BaseCacheService implements ICacheService {
   }
 }
 
-// ── In-Memory Fallback ────────────────────────────────────────────────────────
+function createSwrEntry<T>(value: T, options: SwrOptions<T>): CacheEntry<T> {
+  const { softTtlSeconds, hardTtlSeconds } = options;
+  const softTtl = typeof softTtlSeconds === 'function' ? softTtlSeconds(value) : softTtlSeconds;
+  const hardTtl = typeof hardTtlSeconds === 'function' ? hardTtlSeconds(value) : hardTtlSeconds;
+  return { data: value, cachedAt: Date.now(), ttl: hardTtl, softTtl, hardTtl };
+}
+
+// ── In-Memory Cache ───────────────────────────────────────────────────────────
 
 class MemoryCacheService extends BaseCacheService {
   private store = new Map<string, { json: string; expiresAt: number }>();
   private locks = new Map<string, { token: string; expiresAt: number }>();
+
+  constructor(private readonly maxEntries = Infinity) {
+    super();
+  }
 
   async get<T>(key: string): Promise<T | null> {
     const entry = await this.getEntry<T>(key);
@@ -326,38 +337,25 @@ class MemoryCacheService extends BaseCacheService {
   }
 
   async set(key: string, value: unknown, ttlSeconds: number): Promise<void> {
-    const entry: CacheEntry = {
-      data: value,
-      cachedAt: Date.now(),
-      ttl: ttlSeconds,
-    };
-    this.store.set(key, {
-      json: JSON.stringify(entry),
-      expiresAt: Date.now() + ttlSeconds * 1000,
-    });
+    this.putEntry(key, { data: value, cachedAt: Date.now(), ttl: ttlSeconds }, ttlSeconds);
   }
 
   async setSwr<T>(key: string, value: T, options: SwrOptions<T>): Promise<void> {
-    const softTtl =
-      typeof options.softTtlSeconds === 'function'
-        ? options.softTtlSeconds(value)
-        : options.softTtlSeconds;
-    const hardTtl =
-      typeof options.hardTtlSeconds === 'function'
-        ? options.hardTtlSeconds(value)
-        : options.hardTtlSeconds;
+    const entry = createSwrEntry(value, options);
+    this.putEntry(key, entry, entry.ttl);
+  }
 
-    const entry: CacheEntry<T> = {
-      data: value,
-      cachedAt: Date.now(),
-      ttl: hardTtl,
-      softTtl,
-      hardTtl,
-    };
-    this.store.set(key, {
-      json: JSON.stringify(entry),
-      expiresAt: Date.now() + hardTtl * 1000,
-    });
+  /** Stores an entry, evicting the oldest one when full. Entries over maxChars are not kept. */
+  putEntry(key: string, entry: CacheEntry, keepSeconds: number, maxChars = Infinity): void {
+    this.store.delete(key);
+    const json = JSON.stringify(entry);
+    if (json.length > maxChars) return;
+
+    if (this.store.size >= this.maxEntries) {
+      const oldest = this.store.keys().next().value;
+      if (oldest !== undefined) this.store.delete(oldest);
+    }
+    this.store.set(key, { json, expiresAt: Date.now() + keepSeconds * 1000 });
   }
 
   async acquireLock(key: string, ttlSeconds: number, ownerToken?: string): Promise<string | null> {
@@ -381,12 +379,12 @@ class MemoryCacheService extends BaseCacheService {
     return false;
   }
 
-  protected async delDirect(key: string): Promise<void> {
+  async delDirect(key: string): Promise<void> {
     this.store.delete(key);
     this.locks.delete(key);
   }
 
-  protected async flushDirect(pattern?: string): Promise<number> {
+  async flushDirect(pattern?: string): Promise<number> {
     if (!pattern || pattern === '*') {
       const count = this.store.size;
       this.store.clear();
@@ -414,26 +412,55 @@ class MemoryCacheService extends BaseCacheService {
 
 // ── Upstash Redis Service ─────────────────────────────────────────────────────
 
+/**
+ * Redis cache with a small in-process layer in front of it.
+ *
+ * The in-process layer answers repeated reads without spending Redis commands or bandwidth, and it
+ * takes over completely while Redis is unavailable, for example when the plan quota is exhausted.
+ */
 class RedisCacheService extends BaseCacheService {
   private client: Redis;
   private connected = false;
+  private memory = new MemoryCacheService(CACHE_MEMORY.MAX_ENTRIES);
+  private retryRedisAt = 0;
 
   constructor(url: string, token: string) {
     super();
-    this.client = new Redis({ url, token });
+    this.client = new Redis({
+      url,
+      token,
+      retry: { retries: 1, backoff: () => CACHE_LOCK.MISS_BACKOFF_MS },
+      signal: () => AbortSignal.timeout(CACHE_LOCK.REDIS_PING_TIMEOUT_MS),
+    });
   }
 
-  async ping(timeoutMs = CACHE_LOCK.REDIS_PING_TIMEOUT_MS): Promise<boolean> {
+  async ping(): Promise<boolean> {
     try {
-      const timeoutPromise = new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('Redis ping timeout')), timeoutMs)
-      );
-      const res = await Promise.race([this.client.ping(), timeoutPromise]);
-      this.connected = res === 'PONG';
-      return this.connected;
+      this.connected = (await this.client.ping()) === 'PONG';
     } catch {
       this.connected = false;
-      return false;
+    }
+    return this.connected;
+  }
+
+  /**
+   * Runs a Redis command, or the in-process equivalent while Redis is unavailable.
+   * After a failure Redis is left alone for a while instead of slowing down every request.
+   */
+  private async withRedis<T>(command: () => Promise<T>, fallback: () => Promise<T>): Promise<T> {
+    if (Date.now() < this.retryRedisAt) return fallback();
+
+    try {
+      const result = await command();
+      if (!this.connected) console.log('[Cache] Redis is available again.');
+      this.connected = true;
+      return result;
+    } catch (err) {
+      this.retryRedisAt = Date.now() + CACHE_MEMORY.REDIS_RETRY_SECONDS * 1000;
+      this.connected = false;
+      const reason = (err instanceof Error ? err.message : String(err)).slice(0, 200);
+      console.warn(`[Cache] Redis unavailable, using memory for ${CACHE_MEMORY.REDIS_RETRY_SECONDS}s: ${reason}`);
+      return fallback();
     }
   }
 
@@ -448,112 +475,104 @@ class RedisCacheService extends BaseCacheService {
   }
 
   async getEntry<T>(key: string): Promise<CacheEntry<T> | null> {
-    try {
-      const raw = await this.client.get<CacheEntry<T>>(key);
-      if (!raw) {
-        return null;
-      }
-      return raw;
-    } catch (err) {
-      console.warn('[Cache] Redis GET failed:', err instanceof Error ? err.message : err);
-      return null;
-    }
+    const local = await this.memory.getEntry<T>(key);
+    if (local) return local;
+
+    return this.withRedis(
+      async () => {
+        const entry = await this.client.get<CacheEntry<T>>(key);
+        if (entry) this.remember(key, entry);
+        return entry ?? null;
+      },
+      async () => null
+    );
   }
 
   async set(key: string, value: unknown, ttlSeconds: number): Promise<void> {
-    try {
-      const entry: CacheEntry = {
-        data: value,
-        cachedAt: Date.now(),
-        ttl: ttlSeconds,
-      };
-      await this.client.set(key, entry, { ex: ttlSeconds });
-    } catch (err) {
-      console.warn('[Cache] Redis SET failed:', err instanceof Error ? err.message : err);
-    }
+    await this.store(key, { data: value, cachedAt: Date.now(), ttl: ttlSeconds });
   }
 
   async setSwr<T>(key: string, value: T, options: SwrOptions<T>): Promise<void> {
-    try {
-      const softTtl =
-        typeof options.softTtlSeconds === 'function'
-          ? options.softTtlSeconds(value)
-          : options.softTtlSeconds;
-      const hardTtl =
-        typeof options.hardTtlSeconds === 'function'
-          ? options.hardTtlSeconds(value)
-          : options.hardTtlSeconds;
+    await this.store(key, createSwrEntry(value, options));
+  }
 
-      const entry: CacheEntry<T> = {
-        data: value,
-        cachedAt: Date.now(),
-        ttl: hardTtl,
-        softTtl,
-        hardTtl,
-      };
-      await this.client.set(key, entry, { ex: hardTtl });
-    } catch (err) {
-      console.warn('[Cache] Redis SET SWR failed:', err instanceof Error ? err.message : err);
+  private async store(key: string, entry: CacheEntry): Promise<void> {
+    if (entry.ttl <= CACHE_MEMORY.MEMORY_ONLY_TTL_SECONDS) {
+      this.memory.putEntry(key, entry, entry.ttl);
+      return;
     }
+    await this.withRedis(
+      async () => {
+        await this.client.set(key, entry, { ex: entry.ttl });
+        this.remember(key, entry);
+      },
+      async () => this.memory.putEntry(key, entry, entry.ttl)
+    );
+  }
+
+  /** Keeps a short-lived local copy of a value stored in Redis, unless it is too large. */
+  private remember(key: string, entry: CacheEntry): void {
+    const remainingSeconds = entry.ttl - (Date.now() - entry.cachedAt) / 1000;
+    this.memory.putEntry(
+      key,
+      entry,
+      Math.min(remainingSeconds, CACHE_MEMORY.MAX_AGE_SECONDS),
+      CACHE_MEMORY.MAX_ENTRY_CHARS
+    );
   }
 
   async acquireLock(key: string, ttlSeconds: number, ownerToken?: string): Promise<string | null> {
     const token = ownerToken ?? `${Date.now()}:${Math.random().toString(36).slice(2)}`;
-    try {
-      const lockKey = `f1:lock:revalidate:${key}`;
-      const res = await this.client.set(lockKey, token, { nx: true, ex: ttlSeconds });
-      return res === 'OK' ? token : null;
-    } catch (err) {
-      console.warn('[Cache] Redis lock acquire failed:', err instanceof Error ? err.message : err);
-      return null;
-    }
+    return this.withRedis(
+      async () => {
+        const res = await this.client.set(`f1:lock:revalidate:${key}`, token, { nx: true, ex: ttlSeconds });
+        return res === 'OK' ? token : null;
+      },
+      () => this.memory.acquireLock(key, ttlSeconds, token)
+    );
   }
 
   async releaseLock(key: string, ownerToken?: string): Promise<boolean> {
-    try {
-      const lockKey = `f1:lock:revalidate:${key}`;
-      if (!ownerToken) {
-        await this.client.del(lockKey);
-        return true;
-      }
-      const lua = `
-        if redis.call("get", KEYS[1]) == ARGV[1] then
-          return redis.call("del", KEYS[1])
-        else
-          return 0
-        end
-      `;
-      const res = await this.client.eval(lua, [lockKey], [ownerToken]);
-      return res === 1;
-    } catch (err) {
-      console.warn('[Cache] Redis lock release failed:', err instanceof Error ? err.message : err);
-      return false;
-    }
+    return this.withRedis(
+      async () => {
+        const lockKey = `f1:lock:revalidate:${key}`;
+        if (!ownerToken) {
+          await this.client.del(lockKey);
+          return true;
+        }
+        const lua = `
+          if redis.call("get", KEYS[1]) == ARGV[1] then
+            return redis.call("del", KEYS[1])
+          else
+            return 0
+          end
+        `;
+        return (await this.client.eval(lua, [lockKey], [ownerToken])) === 1;
+      },
+      () => this.memory.releaseLock(key, ownerToken)
+    );
   }
 
   protected async delDirect(key: string): Promise<void> {
-    try {
-      await this.client.del(key);
-    } catch (err) {
-      console.warn('[Cache] Redis DEL failed:', err instanceof Error ? err.message : err);
-    }
+    await this.memory.delDirect(key);
+    await this.withRedis(
+      async () => {
+        await this.client.del(key);
+      },
+      async () => {}
+    );
   }
 
   protected async flushDirect(pattern?: string): Promise<number> {
-    try {
-      const queryPattern = pattern ?? 'f1:*';
-      const keys = await this.client.keys(queryPattern);
-
-      if (!keys || keys.length === 0) {
-        return 0;
-      }
-
-      await this.client.del(...keys);
-      return keys.length;
-    } catch (err) {
-      console.warn('[Cache] Redis FLUSH failed:', err instanceof Error ? err.message : err);
-      return 0;
-    }
+    const localCount = await this.memory.flushDirect(pattern);
+    return this.withRedis(
+      async () => {
+        const keys = await this.client.keys(pattern ?? 'f1:*');
+        if (keys.length > 0) await this.client.del(...keys);
+        return keys.length;
+      },
+      async () => localCount
+    );
   }
 
   isConnected(): boolean {

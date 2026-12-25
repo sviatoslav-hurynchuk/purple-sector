@@ -29,6 +29,23 @@ export const CACHE_TTL = {
 } as const;
 
 /**
+ * Limits of the in-process layer in front of Redis. They bound memory use (about 30 MB) and how
+ * long one backend instance can miss a deletion made by another.
+ */
+export const CACHE_MEMORY = {
+  /** Longest time a value read from Redis is served without asking Redis again */
+  MAX_AGE_SECONDS: 300,
+  /** Values living this long or less never reach Redis: they expire before saving any upstream call */
+  MEMORY_ONLY_TTL_SECONDS: 60,
+  /** Largest serialized value kept in process; race telemetry is bigger and stays in Redis */
+  MAX_ENTRY_CHARS: 100_000,
+  /** Maximum number of values kept in process */
+  MAX_ENTRIES: 300,
+  /** How long to leave Redis alone after it fails */
+  REDIS_RETRY_SECONDS: 60,
+} as const;
+
+/**
  * Standard lock timeouts and retry parameters for distributed coordination.
  */
 export const CACHE_LOCK = {
