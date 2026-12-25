@@ -39,7 +39,8 @@ const handleRaceSession = async (req: Request, res: Response): Promise<void> => 
       swrKey,
       () => getRaceSessionData(season, round),
       {
-        softTtlSeconds: CACHE_TTL.ONE_MINUTE,
+        // Only completed races are stored, so there is nothing to gain from rewriting megabytes every minute
+        softTtlSeconds: CACHE_TTL.SIX_HOURS,
         hardTtlSeconds: CACHE_TTL.ONE_DAY,
         shouldCache: (data) => Boolean(data?.isComplete),
       }

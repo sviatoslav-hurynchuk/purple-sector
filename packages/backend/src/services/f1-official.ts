@@ -1,4 +1,5 @@
 import { cache } from './cache';
+import { isRaceWeekend } from '../utils/season';
 import type { OfficialDriverStats } from '../types/f1';
 import { DEFAULT_URLS } from '../constants/urls';
 
@@ -41,11 +42,6 @@ const ACTIVE_GRID_DRIVERS = new Set([
   'albon', 'sainz', 'carlos_sainz', 'bearman', 'ocon', 'hulkenberg',
   'bortoleto', 'lawson', 'lindblad', 'arvid_lindblad', 'bottas', 'perez'
 ]);
-
-function isRaceWeekend(now = new Date()): boolean {
-  const day = now.getUTCDay();
-  return day === 0 || day === 5 || day === 6;
-}
 
 function getOfficialDriverTTL(driverId: string): number {
   const isActive = ACTIVE_GRID_DRIVERS.has(driverId.trim().toLowerCase());

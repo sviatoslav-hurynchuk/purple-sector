@@ -28,7 +28,6 @@ import {
   mapWeather,
   normalizeCompound,
 } from './openf1-mapper';
-import { cache } from './cache';
 
 const POLL_INTERVAL_MS = 3500; // 3.5s per cycle (~17 req/min per endpoint)
 
@@ -236,9 +235,6 @@ export class LivePollingEngine extends EventEmitter {
     this.emit('start', { sessionKey: this.sessionKey });
     this.emit('state', this.state);
 
-    // Save initial snapshot to Redis
-    await cache.set(`f1:session:${this.sessionKey}:snapshot`, this.state, 15);
-
     // 5. Start poll loop
     this.scheduleNextPoll();
     return true;
@@ -414,21 +410,6 @@ export class LivePollingEngine extends EventEmitter {
       if (stateChanged && this.isRunning && this.sessionGeneration === generation && this.sessionKey === sKey) {
         this.state.lastUpdated = new Date().toISOString();
         this.emit('state', this.state);
-
-        // Update Redis snapshot & interval keys with short TTLs
-        await Promise.all([
-          cache.set(`f1:session:${sKey}:snapshot`, this.state, 10),
-          cache.set(
-            `f1:session:${sKey}:intervals`,
-            this.state.drivers.map((d) => ({
-              driverNumber: d.driverNumber,
-              position: d.position,
-              gapToLeader: d.gapToLeader,
-              interval: d.interval,
-            })),
-            5
-          ),
-        ]);
       }
     } catch (err) {
       console.warn('[LivePolling] Error in poll cycle:', err instanceof Error ? err.message : err);

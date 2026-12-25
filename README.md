@@ -215,6 +215,7 @@ pnpm dev
 # Or run individually
 pnpm dev:backend    # Express API at http://localhost:3001
 pnpm dev:frontend   # Next.js app at http://localhost:3000
+pnpm --filter backend test   # Backend tests
 ```
 
 ---
@@ -354,6 +355,7 @@ The backend implements an asynchronous **Stale-While-Revalidate (SWR)** caching 
 - **Dual TTL Freshness Model**:
   - **Soft TTL**: Duration data is considered strictly fresh (e.g. 60s). Handled with immediate `<3ms` cache return.
   - **Hard TTL**: Maximum retention window in Redis (up to 7 days). Requests hitting stale data (`softTtl <= age < hardTtl`) receive cached data **instantly** without waiting, while an asynchronous revalidation task is dispatched in the background.
+- **In-Process Layer & Redis Failover**: Small values are also kept in process memory for up to 5 minutes, so repeated reads do not spend Redis commands or bandwidth. If Redis fails or runs out of quota, the backend serves from memory and retries Redis after a minute.
 - **Singleflight Promise Coalescing**: Concurrent requests for the exact same uncached key share a single in-flight Promise (`Map<string, Promise<unknown>>`), preventing cache stampedes when keys expire.
 - **Distributed Mutex Lock (`acquireLock`)**: Background revalidation executes under an atomic Redis lock (`SET f1:lock:revalidate:<key> 1 NX EX <ttl>`). Only one worker refreshes upstream, preventing duplicate upstream fetches across backend instances.
 - **Zero Cold-Start Latency**: First-time dashboard and modal loads avoid upstream network roundtrips entirely when warm.
@@ -364,8 +366,8 @@ The backend implements an asynchronous **Stale-While-Revalidate (SWR)** caching 
   - `X-Cache-Status: MISS`: Data was absent or hard expired; synchronously fetched under singleflight protection.
 - **Autonomous Background Cache Refresher (`CacheRefresherService`)**:
   - Autonomous background timer service continuously keeping hot routes fresh.
-  - Dynamically switches interval: **35s** during race weekends/active sessions, **180s** mid-week.
-  - Proactively refreshes `/next`, championship standings, and active OpenF1 session highlights before keys ever expire.
+  - Dynamically switches interval: **120s** during race weekends, **180s** otherwise. Race weekends come from the season calendar, not from the day of the week.
+  - Proactively refreshes `/next`, championship standings, and the season schedule. Full race telemetry is cached on demand only, and live session state stays in process memory, to stay within the Upstash free tier.
   - Graceful lifecycle integration with `SIGTERM` and `SIGINT`.
 - **Negative Caching**: Non-existent lookups are cached for 5 minutes (`NEGATIVE_CACHE`), preventing brute-force parameter spamming from exhausting upstream rate limits.
 - **Adaptive Scraper TTLs**:
