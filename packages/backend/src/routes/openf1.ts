@@ -1,3 +1,6 @@
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import type { ReadableStream } from 'node:stream/web';
 import { Router, Request, Response } from 'express';
 import { cache } from '../services/cache';
 import {
@@ -10,10 +13,13 @@ import {
   resolveSessionKey,
 } from '../services/openf1';
 import { getAudioTranscript } from '../services/transcription';
-import { CACHE_TTL, F1_HISTORICAL_BOUNDS, isAllowedF1OfficialHost } from '../constants';
+import { CACHE_TTL, F1_HISTORICAL_BOUNDS, parseTeamRadioUrl } from '../constants';
 import { setCacheHeaders } from '../utils/http';
 
 const router: Router = Router();
+
+/** Time for the CDN to start answering. The download itself takes as long as the listener's connection needs. */
+const AUDIO_PROXY_TIMEOUT_MS = 10_000;
 
 /**
  * GET /api/openf1/race/:season/:round
@@ -54,7 +60,7 @@ const handleRaceSession = async (req: Request, res: Response): Promise<void> => 
     }
 
     res.setHeader('X-Cache-Status', result.status);
-    setCacheHeaders(res, CACHE_TTL.ONE_DAY);
+    setCacheHeaders(res, result.data.isComplete ? CACHE_TTL.ONE_DAY : CACHE_TTL.ONE_MINUTE);
     res.json(result.data);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unknown error';
@@ -253,30 +259,27 @@ router.get('/race_control/:sessionKey', async (req: Request, res: Response) => {
  */
 router.get('/audio-proxy', async (req: Request, res: Response) => {
   try {
-    const rawUrl = req.query.url as string;
+    const rawUrl = req.query.url;
     if (!rawUrl) {
       res.status(400).json({ error: 'Missing url parameter' });
       return;
     }
 
-    let parsed: URL;
-    try {
-      parsed = new URL(rawUrl);
-    } catch {
-      res.status(400).json({ error: 'Invalid URL' });
-      return;
-    }
-
-    // Security check: only proxy official Formula 1 timing audio CDN over HTTPS
-    const host = parsed.hostname;
-    if (parsed.protocol !== 'https:' || !isAllowedF1OfficialHost(host)) {
+    const clipUrl = typeof rawUrl === 'string' ? parseTeamRadioUrl(rawUrl) : null;
+    if (!clipUrl) {
       res.status(403).json({ error: 'Origin not allowed for audio proxying' });
       return;
     }
 
-    const upstream = await fetch(parsed.href, { redirect: 'manual' });
+    // Stops the download when the listener leaves or the CDN does not answer
+    const download = new AbortController();
+    res.on('close', () => download.abort());
+    const answerTimer = setTimeout(() => download.abort(), AUDIO_PROXY_TIMEOUT_MS);
+    const upstream = await fetch(clipUrl, { redirect: 'manual', signal: download.signal }).finally(() =>
+      clearTimeout(answerTimer)
+    );
     if (!upstream.ok || !upstream.body) {
-      res.status(upstream.status).json({ error: 'Failed to fetch upstream audio stream' });
+      res.status(502).json({ error: 'Failed to fetch upstream audio stream' });
       return;
     }
 
@@ -285,9 +288,10 @@ router.get('/audio-proxy', async (req: Request, res: Response) => {
     const length = upstream.headers.get('content-length');
     if (length) res.setHeader('Content-Length', length);
 
-    const { Readable } = await import('stream');
-    Readable.fromWeb(upstream.body as import('stream/web').ReadableStream).pipe(res);
+    // Unlike pipe(), pipeline() turns a broken download into a rejection instead of an uncaught error
+    await pipeline(Readable.fromWeb(upstream.body as ReadableStream), res);
   } catch (err) {
+    if (res.headersSent || res.destroyed) return;
     const message = err instanceof Error ? err.message : 'Audio proxy error';
     res.status(500).json({ error: message });
   }

@@ -18,12 +18,23 @@ export const DEFAULT_URLS = {
  */
 export const JOLPICA_USER_AGENT = 'f1-dashboard/1.0';
 
-/** Allowed official Formula 1 hostnames for audio proxy and scraping */
-export const F1_ALLOWED_DOMAINS = ['formula1.com'] as const;
+const TEAM_RADIO_ORIGIN = 'https://livetiming.formula1.com';
+/** Letters may be accented, as in "São_Paulo_Grand_Prix". */
+const TEAM_RADIO_PATH = /^\/static(\/[\p{L}\p{N}_.-]+)+\/TeamRadio\/[\p{L}\p{N}_.-]+\.mp3$/u;
 
 /**
- * Validates whether a parsed hostname belongs to official Formula 1 domains.
+ * Returns the canonical address of a team radio clip, or null for any other URL.
+ * Query, fragment and percent-encoding variants of one clip give the same address, so it is cached once.
  */
-export function isAllowedF1OfficialHost(host: string): boolean {
-  return host === 'formula1.com' || host.endsWith('.formula1.com');
+export function parseTeamRadioUrl(rawUrl: string): string | null {
+  try {
+    const { origin, pathname } = new URL(rawUrl);
+    const path = decodeURIComponent(pathname);
+    if (origin !== TEAM_RADIO_ORIGIN || !TEAM_RADIO_PATH.test(path)) return null;
+    const clip = new URL(path, TEAM_RADIO_ORIGIN);
+    // Encoded ".." segments only take effect now, so the path must still be the one that was checked
+    return decodeURIComponent(clip.pathname) === path ? clip.href : null;
+  } catch {
+    return null;
+  }
 }
