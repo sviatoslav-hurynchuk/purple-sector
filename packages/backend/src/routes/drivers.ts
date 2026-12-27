@@ -58,7 +58,7 @@ router.get('/:driverId', async (req: Request, res: Response) => {
       return;
     }
 
-    setCacheHeaders(res, CACHE_TTL.ONE_DAY);
+    setCacheHeaders(res, profile.isIncomplete ? CACHE_TTL.ONE_MINUTE : CACHE_TTL.ONE_DAY);
     res.json(profile);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unknown error';

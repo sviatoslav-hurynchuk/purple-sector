@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, mock, test } from 'node:test';
 import express from 'express';
+import driversRouter from '../src/routes/drivers';
 import standingsRouter from '../src/routes/standings';
 import { cache } from '../src/services/cache';
 import { getDriverProfile, getConstructorProfile } from '../src/services/jolpica';
@@ -145,6 +146,67 @@ test('leading an unfinished season is not a title', async () => {
   assert.equal((await getDriverProfile('antonelli'))?.careerStats.championships, 0);
 });
 
+// The season list says two seasons, the 2025 result is available
+const ANTONELLI_TWO_SEASONS: Parameters<typeof stubFetch>[0] = [
+  [/drivers\/antonelli\/seasons/, seasons('2025', '2026')],
+  [/2025\/drivers\/antonelli\/driverStandings/, {
+    MRData: { StandingsTable: { StandingsLists: [{ round: '24', DriverStandings: [{ position: '7', points: '150', wins: '0' }] }] } },
+  }],
+  ...ANTONELLI_ROUTES,
+];
+
+test('a current driver whose season list failed to load gets the full history a minute later', async () => {
+  setDate('2026-06-02T13:00:00Z');
+  restore = stubFetch([[/drivers\/antonelli\/seasons/, 403], ...ANTONELLI_TWO_SEASONS]);
+  assert.equal((await getDriverProfile('antonelli'))?.seasonHistory.length, 1);
+  restore();
+  restore = stubFetch(ANTONELLI_TWO_SEASONS);
+  mock.timers.setTime(Date.parse('2026-06-02T13:02:00Z'));
+  assert.equal((await getDriverProfile('antonelli'))?.seasonHistory.length, 2);
+});
+
+test('a champion whose title check failed gets the title back a minute later', async () => {
+  setDate('2026-06-02T14:00:00Z');
+  restore = stubFetch([[/2026\.json/, 403], ...ANTONELLI_TWO_SEASONS]);
+  assert.equal((await getDriverProfile('antonelli'))?.careerStats.championships, 0);
+  restore();
+  restore = stubFetch(ANTONELLI_TWO_SEASONS);
+  mock.timers.setTime(Date.parse('2026-06-02T14:02:00Z'));
+  assert.equal((await getDriverProfile('antonelli'))?.careerStats.championships, 1);
+});
+
+test('browsers and the CDN keep an incomplete driver profile for a minute at most', async () => {
+  setDate('2026-06-02T15:00:00Z');
+  const server = express().use(driversRouter).listen(0, '127.0.0.1');
+  try {
+    await once(server, 'listening');
+    const cacheControl = async () => {
+      const res = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/antonelli`);
+      await res.arrayBuffer();
+      return res.headers.get('cache-control') ?? '';
+    };
+    restore = stubFetch([[/drivers\/antonelli\/seasons/, 403], ...ANTONELLI_TWO_SEASONS]);
+    assert.match(await cacheControl(), /max-age=60,/);
+    restore();
+    await cache.flush('f1:*');
+    restore = stubFetch(ANTONELLI_TWO_SEASONS);
+    assert.match(await cacheControl(), /max-age=86400,/);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test('a retired champion does not depend on the current standings', async () => {
+  setDate('2026-06-02T16:00:00Z');
+  restore = stubFetch([[/2026/, 403], ...SENNA_ROUTES]);
+  await getDriverProfile('senna');
+  restore();
+  mock.timers.setTime(Date.parse('2026-06-02T16:05:00Z'));
+  restore = stubFetch([[/./, 403]]);
+  assert.equal((await getDriverProfile('senna'))?.careerStats.championships, 3);
+});
+
 test('the 2026 title stays with the champion after New Year, before formula1.com counts it', async () => {
   setDate('2027-01-02T12:00:00Z');
   restore = stubFetch(ANTONELLI_ROUTES);
@@ -243,4 +305,15 @@ test('a comeback late in the year is counted after New Year, despite the stored 
     ...SENNA_ROUTES,
   ]);
   assert.equal((await getDriverProfile('senna'))?.careerStats.totalRaces, 163);
+});
+
+test('before the first race of a season a complete profile is not built again every minute', async () => {
+  setDate('2028-01-10T12:00:00Z');
+  const empty = { MRData: { StandingsTable: { StandingsLists: [] } } };
+  restore = stubFetch([[/2028\/(driver|constructor)Standings/, empty], [/2028\.json/, schedule('2028', 3)], ...ANTONELLI_TWO_SEASONS]);
+  await getDriverProfile('antonelli');
+  restore();
+  mock.timers.setTime(Date.parse('2028-01-10T12:05:00Z'));
+  restore = stubFetch([[/./, 403]]);
+  assert.equal((await getDriverProfile('antonelli'))?.seasonHistory.length, 2);
 });
