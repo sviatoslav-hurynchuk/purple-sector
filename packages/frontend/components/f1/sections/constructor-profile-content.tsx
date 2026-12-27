@@ -28,6 +28,7 @@ import { DriverImage } from '@/components/f1/driver-image';
 import { ConstructorDriverRoster } from '@/components/f1/constructor-driver-roster';
 import { ConstructorBackLink } from './constructor-back-link';
 import { cn } from '@/lib/utils';
+import { resolveResultsSeason } from '@/lib/season';
 import type { ConstructorStanding, DriverStanding } from '@/types/f1';
 
 interface ConstructorProfileContentProps {
@@ -37,7 +38,7 @@ interface ConstructorProfileContentProps {
 export async function ConstructorProfileContent({
   constructorId,
 }: ConstructorProfileContentProps) {
-  const currentYear = new Date().getFullYear();
+  const currentYear = await resolveResultsSeason();
 
   // Lean parallel fetch: constructor profile and season standings
   const [profile, constructorStandings, driverStandings] = await Promise.all([

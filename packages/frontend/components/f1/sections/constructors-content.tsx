@@ -8,7 +8,8 @@ import { CountryFlag } from '@/components/f1/country-flag';
 import { TeamLogo } from '@/components/f1/team-logo';
 import { getDriverPhotoUrl } from '@/lib/driver-photos';
 import { getTeamTheme } from '@/lib/team-colors';
-import { parseYear, getMaxYear, cn } from '@/lib/utils';
+import { cn } from '@/lib/utils';
+import { resolveResultsSeason } from '@/lib/season';
 import { PreloadedContent } from '@/components/f1/preloaded-content';
 import { ConstructorsPageSkeleton } from '@/components/f1/skeletons/constructors-page-skeleton';
 import type { DriverStanding, ConstructorStanding, Constructor } from '@/types/f1';
@@ -98,7 +99,7 @@ export async function ConstructorsContent({
   allYears,
 }: ConstructorsContentProps) {
   const params = await searchParams;
-  const year = parseYear(params.season, getMaxYear());
+  const year = await resolveResultsSeason(params.season);
 
   // Fetch constructors, driver standings, and constructor standings for the season in parallel
   const [constructorsResult, driverStandingsResult, constructorStandings] = await Promise.all([

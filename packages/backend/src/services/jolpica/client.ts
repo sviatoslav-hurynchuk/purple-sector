@@ -1,5 +1,5 @@
 import { cache } from '../cache';
-import { CACHE_TTL, JOLPICA_LIMITS, DEFAULT_URLS } from '../../constants';
+import { CACHE_TTL, JOLPICA_LIMITS, JOLPICA_USER_AGENT, DEFAULT_URLS } from '../../constants';
 export {
   getCurrentSeason,
   isRaceWeekend,
@@ -122,7 +122,7 @@ export async function jolpicaFetch<T>(path: string, timeoutMs = 10000): Promise<
   const [pathnameRaw, query] = path.split('?', 2);
   const pathname = pathnameRaw.endsWith('.json') ? pathnameRaw.slice(0, -5) : pathnameRaw;
   const url = `${BASE_URL}${pathname}.json${query ? `?${query}` : ''}`;
-  const res = await enqueueJolpicaRequest(url, {}, 3, timeoutMs);
+  const res = await enqueueJolpicaRequest(url, { headers: { 'User-Agent': JOLPICA_USER_AGENT } }, 3, timeoutMs);
 
   if (!res.ok) {
     throw new Error(`Jolpica API error: ${res.status} — ${url}`);
