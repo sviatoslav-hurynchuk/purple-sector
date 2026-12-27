@@ -59,6 +59,28 @@ const TEAM_SLUG_MAP: Record<string, string> = {
   racing_point: 'racingpoint',
 };
 
+/** Media slugs that have a white logo in the 2026 folder of the F1 CDN */
+const WHITE_LOGO_SLUGS = new Set([
+  'mercedes',
+  'ferrari',
+  'mclaren',
+  'redbullracing',
+  'alpine',
+  'astonmartin',
+  'williams',
+  'haas',
+  'audi',
+  'cadillac',
+  'racingbulls',
+]);
+
+/** Official single-colour white logo for dark backgrounds, or null if the team has none. */
+export function getWhiteTeamLogoUrl(constructorId: string): string | null {
+  const slug = TEAM_SLUG_MAP[constructorId.toLowerCase()];
+  if (!slug || !WHITE_LOGO_SLUGS.has(slug)) return null;
+  return `${F1_MEDIA_CDN_URL}/image/upload/v1740000001/common/f1/2026/${slug}/2026${slug}logowhite.svg`;
+}
+
 /**
  * Comprehensive F1 Driver Registry with codes, team histories, and media links.
  */
