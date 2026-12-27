@@ -5,6 +5,7 @@ import type {
   DriverCareerStats,
 } from '../../types/f1';
 import { getOfficialF1DriverStats, invalidateOfficialDriverCache } from '../f1-official';
+import { CACHE_TTL } from '../../constants/cache';
 import { DEFAULT_URLS } from '../../constants/urls';
 import { cache } from '../cache';
 import { getDriverStandings } from './standings';
@@ -133,12 +134,13 @@ export async function getDriverProfile(driverId: string): Promise<DriverProfile 
     'lewis-hamilton': 'hamilton',
   };
   const id = idMap[rawId] ?? rawId;
-  const cacheKey = `f1:driver:profile:v3:${id}`;
+  const cacheKey = `f1:driver:profile:v4:${id}`;
 
   return cachedFetch<DriverProfile | null>(
     cacheKey,
     (profile) => {
       if (!profile) return TTL.NEGATIVE_CACHE;
+      if (profile.isIncomplete) return CACHE_TTL.ONE_MINUTE;
       if (profile.seasonHistory.length === 0 || profile.careerStats.totalRaces === 0) return 60;
       if (profile.expectedSeasonsCount && profile.seasonHistory.length < profile.expectedSeasonsCount) {
         return 60;
@@ -153,9 +155,11 @@ export async function getDriverProfile(driverId: string): Promise<DriverProfile 
     async () => {
       // Current drivers have fallback data. For anyone else a failed request would turn into missing titles and wins.
       const hasFallback = Boolean(lookupDriverRegistry(id) ?? lookupDriverRegistry(rawId));
+      let isIncomplete = false;
       const nullIfFallback = (err: unknown): null => {
-        if (hasFallback) return null;
-        throw err;
+        if (!hasFallback) throw err;
+        isIncomplete = true;
+        return null;
       };
 
       // Fetch driver bio and seasons from Jolpica
@@ -240,9 +244,16 @@ export async function getDriverProfile(driverId: string): Promise<DriverProfile 
       }
 
       // Fetch live standings and championship clinch status for the current season (Single Source of Truth)
+      const racesNow = hasFallback || seasons.includes(currentSeason);
       const [liveStandings, clinchStatus] = await Promise.all([
-        getDriverStandings(currentSeason).catch(() => []),
-        getDriverChampionshipStatus(currentSeason).catch(() => null),
+        getDriverStandings(currentSeason).catch(() => {
+          if (racesNow) isIncomplete = true;
+          return [];
+        }),
+        getDriverChampionshipStatus(currentSeason).catch(() => {
+          if (racesNow) isIncomplete = true;
+          return null;
+        }),
       ]);
 
       const liveStanding = liveStandings.find(
@@ -380,6 +391,7 @@ export async function getDriverProfile(driverId: string): Promise<DriverProfile 
         officialStats,
         isClinchedChampion,
         expectedSeasonsCount: seasons.length,
+        isIncomplete,
       };
     }
   );
@@ -391,7 +403,7 @@ export async function getDriverProfile(driverId: string): Promise<DriverProfile 
 export async function invalidateDriverProfileCache(driverId: string): Promise<void> {
   const rawId = driverId.trim().toLowerCase();
   await Promise.allSettled([
-    cache.del(`f1:driver:profile:v3:${rawId}`),
+    cache.del(`f1:driver:profile:v4:${rawId}`),
     invalidateOfficialDriverCache(rawId),
   ]);
 }

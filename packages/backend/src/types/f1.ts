@@ -215,6 +215,8 @@ export interface DriverProfile {
   seasonHistory: DriverSeasonStanding[];
   officialStats?: OfficialDriverStats | null;
   expectedSeasonsCount?: number;
+  /** Set when a part failed to load, so the profile must be built again soon */
+  isIncomplete?: boolean;
   isClinchedChampion?: boolean;
 }
 

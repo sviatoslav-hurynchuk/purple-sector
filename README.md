@@ -375,6 +375,7 @@ The backend implements an asynchronous **Stale-While-Revalidate (SWR)** caching 
   - Race weekend active drivers: 30 minutes.
   - Midweek active drivers: 12 hours.
   - Retired/historical drivers: 30 days.
+- **Incomplete Driver Profiles**: If the season list, standings or title check of a current driver fails to load, the profile is still shown but kept for one minute only, by the backend and in `Cache-Control`.
 - **Event-Driven Post-Race Invalidation**: Completing a Grand Prix triggers automatic cache invalidation for affected driver and constructor profile keys, ensuring instant statistical freshness without manual intervention.
 - **Single Source of Truth Profile Reconciliation**: Dynamic driver profiles actively query live season standings to guarantee 100% synchronization between dashboard standings, race results, and career biography totals.
 - **Fail-Fast Error Propagation**: Critical multi-season operations reject immediately upon season fetch failures rather than returning partial histories that downstream HTTP and Next.js caches might retain.
@@ -413,7 +414,7 @@ f1:championship:drivers:{season}
 f1:championship:constructors:{season}
 f1:drivers:{season}
 f1:driver:{driverId}
-f1:driver:profile:v2:{driverId}
+f1:driver:profile:v4:{driverId}
 f1:constructors:{season}
 f1:constructor:{constructorId}
 f1:h2h:{season}
