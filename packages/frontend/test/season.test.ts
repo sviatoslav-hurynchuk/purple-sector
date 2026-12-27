@@ -99,3 +99,9 @@ test('during an outage does not send race links back to last season', async () =
   at('2027-02-10T12:00:00Z');
   expect(await settle(resolveCalendarSeason())).toBe(2027);
 });
+
+test('uses the first season when the query repeats it', async () => {
+  at('2027-01-01T12:00:00Z');
+  expect(await resolveResultsSeason(['2024', '2025'])).toBe(2024);
+  expect(await resolveCalendarSeason(['2024', '2025'])).toBe(2024);
+});
