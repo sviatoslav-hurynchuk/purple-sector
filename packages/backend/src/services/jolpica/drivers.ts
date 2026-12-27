@@ -28,6 +28,23 @@ export interface DriverTable {
 
 export type JolpicaDriversResponse = JolpicaResponse<'DriverTable', DriverTable>;
 
+type CareerTotals = Pick<DriverCareerStats, 'podiums' | 'poles' | 'totalRaces'>;
+
+/** Career totals counted by Jolpica, for drivers without a formula1.com page. */
+async function getJolpicaCareerTotals(driverId: string, wins: number): Promise<CareerTotals> {
+  const count = async (path: string) => {
+    const res = await jolpicaFetch<JolpicaResponse<'RaceTable', unknown>>(`/drivers/${driverId}/${path}.json?limit=1`);
+    return parseInt(res.MRData.total, 10);
+  };
+  const [seconds, thirds, poles, totalRaces] = await Promise.all([
+    count('results/2'),
+    count('results/3'),
+    count('grid/1/results'),
+    count('races'),
+  ]);
+  return { podiums: wins + seconds + thirds, poles, totalRaces };
+}
+
 export interface Driver2026Entry {
   givenName: string;
   familyName: string;
@@ -95,13 +112,13 @@ export async function getDriverProfile(driverId: string): Promise<DriverProfile 
     'lewis-hamilton': 'hamilton',
   };
   const id = idMap[rawId] ?? rawId;
-  const cacheKey = `f1:driver:profile:v2:${id}`;
+  const cacheKey = `f1:driver:profile:v3:${id}`;
 
   return cachedFetch<DriverProfile | null>(
     cacheKey,
     (profile) => {
       if (!profile) return TTL.NEGATIVE_CACHE;
-      if (profile.seasonHistory.length === 0) return 60;
+      if (profile.seasonHistory.length === 0 || profile.careerStats.totalRaces === 0) return 60;
       if (profile.expectedSeasonsCount && profile.seasonHistory.length < profile.expectedSeasonsCount) {
         return 60;
       }
@@ -113,12 +130,19 @@ export async function getDriverProfile(driverId: string): Promise<DriverProfile 
       return TTL.SCHEDULE_PAST; // 24 hours for historical/retired drivers
     },
     async () => {
+      // Current drivers have fallback data. For anyone else a failed request would turn into missing titles and wins.
+      const hasFallback = Boolean(lookupDriverRegistry(id) ?? lookupDriverRegistry(rawId));
+      const nullIfFallback = (err: unknown): null => {
+        if (hasFallback) return null;
+        throw err;
+      };
+
       // Fetch driver bio and seasons from Jolpica
       const [driverRes, seasonsRes] = await Promise.all([
-        jolpicaFetch<JolpicaDriversResponse>(`/drivers/${id}`).catch(() => null),
+        jolpicaFetch<JolpicaDriversResponse>(`/drivers/${id}`).catch(nullIfFallback),
         jolpicaFetch<
           JolpicaResponse<'SeasonTable', { driverId: string; Seasons: Array<{ season: string }> }>
-        >(`/drivers/${id}/seasons.json?limit=100`).catch(() => null),
+        >(`/drivers/${id}/seasons.json?limit=100`).catch(nullIfFallback),
       ]);
 
       let driver: Driver | undefined = driverRes?.MRData.DriverTable.Drivers[0];
@@ -188,7 +212,7 @@ export async function getDriverProfile(driverId: string): Promise<DriverProfile 
                 };
               },
               60
-            ).catch(() => null); // Catch outside cachedFetch so one season failure doesn't abort the rest
+            ).catch(nullIfFallback); // Outside cachedFetch, so a failure is not stored as a missing season
           }
         );
         seasonHistory = standingsResults.filter((s): s is DriverSeasonStanding => s !== null);
@@ -314,18 +338,19 @@ export async function getDriverProfile(driverId: string): Promise<DriverProfile 
         );
       };
 
-      let championships = officialStats?.career?.worldChampionships ?? 0;
-      if (isClinchedChampion && championships === 0) {
-        championships = 1;
-      }
+      // formula1.com counts a new title late and has no pages for most retired champions
+      const pastTitles = seasonHistory.filter((s) => s.season < currentSeason && s.position === '1').length;
+      const championships = Math.max(
+        officialStats?.career?.worldChampionships ?? 0,
+        pastTitles + (isClinchedChampion ? 1 : 0)
+      );
 
-      const careerStats: DriverCareerStats = {
-        wins: calcWins(),
-        podiums: officialStats?.career?.podiums ?? 0,
-        poles: officialStats?.career?.polePositions ?? 0,
-        championships,
-        totalRaces: officialStats?.career?.grandsPrixEntered ?? 0,
-      };
+      const wins = calcWins();
+      const official = officialStats?.career;
+      const totals: CareerTotals = official
+        ? { podiums: official.podiums, poles: official.polePositions, totalRaces: official.grandsPrixEntered }
+        : ((await getJolpicaCareerTotals(id, wins).catch(nullIfFallback)) ?? { podiums: 0, poles: 0, totalRaces: 0 });
+      const careerStats: DriverCareerStats = { wins, championships, ...totals };
 
       return {
         driver: validDriver,
@@ -345,7 +370,7 @@ export async function getDriverProfile(driverId: string): Promise<DriverProfile 
 export async function invalidateDriverProfileCache(driverId: string): Promise<void> {
   const rawId = driverId.trim().toLowerCase();
   await Promise.allSettled([
-    cache.del(`f1:driver:profile:v2:${rawId}`),
+    cache.del(`f1:driver:profile:v3:${rawId}`),
     invalidateOfficialDriverCache(rawId),
   ]);
 }

@@ -147,6 +147,9 @@ export async function getRaceLaps(
         return null;
       }
 
+      // Before the remaining pages, so that a failure here does not waste a dozen requests
+      const raceResult = await getRaceResult(s, r);
+
       let allLaps: LapData[] = [...firstRace.Laps];
 
       // 2. Fetch remaining pages if needed (sequentially to respect rate limits)
@@ -181,8 +184,7 @@ export async function getRaceLaps(
       const mergedLaps = Array.from(lapMap.values());
       mergedLaps.sort((a, b) => parseInt(a.number, 10) - parseInt(b.number, 10));
 
-      // 4. Fetch race results for driver summaries
-      const raceResult = await getRaceResult(s, r).catch(() => null);
+      // 4. Take the race results for driver summaries
       const results: RaceResultEntry[] =
         raceResult &&
         'Results' in raceResult &&

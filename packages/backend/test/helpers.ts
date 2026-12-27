@@ -2,7 +2,10 @@ import { cache } from '../src/services/cache';
 
 type Route = [match: RegExp, body: unknown];
 
-/** Replaces global fetch so tests never reach Jolpica or OpenF1. Unmatched URLs return an empty list. */
+/**
+ * Replaces global fetch so tests never reach Jolpica or OpenF1. Unmatched URLs return an empty list.
+ * A number as body answers with that HTTP status, a string is sent as HTML.
+ */
 export function stubFetch(routes: Route[]): () => void {
   const original = globalThis.fetch;
   globalThis.fetch = (async (input: Parameters<typeof fetch>[0]) => {
@@ -10,6 +13,8 @@ export function stubFetch(routes: Route[]): () => void {
     if (/127\.0\.0\.1|localhost/.test(url)) return original(input);
     const hit = routes.find(([match]) => match.test(url));
     const body = hit ? hit[1] : /jolpi/.test(url) ? { MRData: {} } : [];
+    if (typeof body === 'number') return new Response(null, { status: body });
+    if (typeof body === 'string') return new Response(body, { headers: { 'content-type': 'text/html' } });
     return new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } });
   }) as typeof fetch;
   return () => {

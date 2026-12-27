@@ -1,4 +1,4 @@
-import type { DriverStanding, ConstructorStanding, Race } from '../../types/f1';
+import type { Race } from '../../types/f1';
 import { cachedFetch, TTL, getCurrentSeason, isRaceWeekend, jolpicaFetch, type JolpicaResponse } from './client';
 import { getRaceSchedule } from './races';
 import { getDriverStandings, getConstructorStandings } from './standings';
@@ -137,6 +137,23 @@ export function calculateRemainingDriverPoints(
   return { maxRemainingPoints, remainingGPs, remainingSprints };
 }
 
+/** Last round included in the standings. Throws if unknown, because a guess would decide or undo a title. */
+async function getCompletedRound(
+  season: string,
+  schedule: Race[],
+  table: 'driverStandings' | 'constructorStandings'
+): Promise<number> {
+  if (Number(season) < Number(getCurrentSeason())) {
+    return Math.max(...schedule.map((race) => Number(race.round)));
+  }
+  const res = await jolpicaFetch<
+    JolpicaResponse<'StandingsTable', { StandingsLists: Array<{ season: string; round: string }> }>
+  >(`/${season}/${table}.json`);
+  const round = parseInt(res.MRData.StandingsTable?.StandingsLists?.[0]?.round ?? '', 10);
+  if (Number.isNaN(round)) throw new Error(`Jolpica did not name the round of the ${season} ${table}`);
+  return round;
+}
+
 function resolveChampionshipTtl(data: ChampionshipClinchStatus): number {
   if (data.season !== getCurrentSeason()) return TTL.SCHEDULE_PAST;
   if (data.totalRounds === 0 || data.leaderPoints === 0) return 30;
@@ -157,8 +174,8 @@ export async function getDriverChampionshipStatus(
     resolveChampionshipTtl,
     async () => {
     const [standings, schedule] = await Promise.all([
-      getDriverStandings(s).catch(() => [] as DriverStanding[]),
-      getRaceSchedule(s).catch(() => [] as Race[]),
+      getDriverStandings(s),
+      getRaceSchedule(s),
     ]);
 
     if (standings.length < 2 || schedule.length === 0) {
@@ -176,19 +193,7 @@ export async function getDriverChampionshipStatus(
       };
     }
 
-    // Determine current completed round from latest standings or schedule
-    // Query Jolpica StandingsTable round
-    const standingsRes = await jolpicaFetch<
-      JolpicaResponse<
-        'StandingsTable',
-        { StandingsLists: Array<{ season: string; round: string }> }
-      >
-    >(`/${s}/driverStandings.json`).catch(() => null);
-
-    const completedRoundNumber = parseInt(
-      standingsRes?.MRData?.StandingsTable?.StandingsLists?.[0]?.round ?? '0',
-      10
-    );
+    const completedRoundNumber = await getCompletedRound(s, schedule, 'driverStandings');
 
     const { maxRemainingPoints, remainingGPs } = calculateRemainingDriverPoints(
       schedule,
@@ -342,8 +347,8 @@ export async function getConstructorChampionshipStatus(
     resolveChampionshipTtl,
     async () => {
     const [standings, schedule] = await Promise.all([
-      getConstructorStandings(s).catch(() => [] as ConstructorStanding[]),
-      getRaceSchedule(s).catch(() => [] as Race[]),
+      getConstructorStandings(s),
+      getRaceSchedule(s),
     ]);
 
     if (standings.length < 2 || schedule.length === 0) {
@@ -361,17 +366,7 @@ export async function getConstructorChampionshipStatus(
       };
     }
 
-    const standingsRes = await jolpicaFetch<
-      JolpicaResponse<
-        'StandingsTable',
-        { StandingsLists: Array<{ season: string; round: string }> }
-      >
-    >(`/${s}/constructorStandings.json`).catch(() => null);
-
-    const completedRoundNumber = parseInt(
-      standingsRes?.MRData?.StandingsTable?.StandingsLists?.[0]?.round ?? '0',
-      10
-    );
+    const completedRoundNumber = await getCompletedRound(s, schedule, 'constructorStandings');
 
     const { maxRemainingPoints, remainingGPs } = calculateRemainingConstructorPoints(
       schedule,

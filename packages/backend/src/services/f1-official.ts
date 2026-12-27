@@ -54,7 +54,7 @@ function getOfficialDriverTTL(driverId: string): number {
 export async function invalidateOfficialDriverCache(driverIdOrSlug: string): Promise<void> {
   const key = driverIdOrSlug.trim().toLowerCase();
   const slug = DRIVER_SLUG_MAP[key] ?? key.replace(/_/g, '-');
-  await cache.del(`f1:official:driver:${slug}`).catch(() => {});
+  await cache.del(`f1:official:driver:v2:${slug}`).catch(() => {});
 }
 
 export async function invalidateAllActiveOfficialDriverCaches(): Promise<void> {
@@ -115,7 +115,7 @@ export async function getOfficialF1DriverStats(driverId: string, givenName?: str
   if (key === 'piquet' && (!first || (!first.includes('nelsinho') && !first.includes('junior')))) return null;
 
   const slug = DRIVER_SLUG_MAP[key] ?? (key === 'verstappen' && first.includes('max') ? 'max-verstappen' : key.replace(/_/g, '-'));
-  const cacheKey = `f1:official:driver:${slug}`;
+  const cacheKey = `f1:official:driver:v2:${slug}`;
 
   // Check cache first
   const cached = await cache.get<OfficialDriverStats>(cacheKey);
@@ -139,6 +139,9 @@ export async function getOfficialF1DriverStats(driverId: string, givenName?: str
     while ((match = regex.exec(html)) !== null) {
       statsMap[match[1].trim()] = match[2].trim();
     }
+
+    // Former drivers are redirected to a results page, which has none of these fields
+    if (statsMap['Grands Prix Entered'] === undefined) return null;
 
     const parseIntSafe = (val?: string) => {
       if (!val) return 0;
@@ -214,7 +217,7 @@ const TEAM_SLUG_MAP: Record<string, string> = {
   sauber: 'kick-sauber',
   kick_sauber: 'kick-sauber',
   kicksauber: 'kick-sauber',
-  audi: 'kick-sauber',
+  audi: 'audi',
 };
 
 /**

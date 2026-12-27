@@ -1,4 +1,5 @@
 import type { Metadata } from 'next';
+import { PHASE_PRODUCTION_BUILD } from 'next/constants';
 import { notFound } from 'next/navigation';
 import { getDriverProfile, isBackendReachable } from '@/lib/api';
 import { DriverProfileContent } from '@/components/f1/sections/driver-profile-content';
@@ -59,7 +60,11 @@ export async function generateMetadata({ params }: DriverPageProps): Promise<Met
 
 export default async function DriverProfilePage({ params }: DriverPageProps) {
   const { driverId } = await params;
-  const profile = await getDriverProfile(driverId).catch(() => null);
+  const profile = await getDriverProfile(driverId).catch((err: unknown) => {
+    // At run time an error keeps the last good page. A build has none, and one driver must not fail it.
+    if (process.env.NEXT_PHASE === PHASE_PRODUCTION_BUILD) return null;
+    throw err;
+  });
 
   if (!profile) {
     notFound();

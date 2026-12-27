@@ -168,6 +168,14 @@ async function apiFetchNullable<T>(path: string, revalidate = 60): Promise<T | n
   }
 }
 
+/** Like apiFetch, but an unknown resource (404) is null. Failures still throw, so they are not shown as "not found". */
+async function apiFetchOr404<T>(path: string, revalidate = 60): Promise<T | null> {
+  const res = await resilientFetch(`${BACKEND_URL}${path}`, isDev ? { cache: 'no-store' } : { next: { revalidate } });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`Backend API error: ${res.status} ${res.statusText} — ${path}`);
+  return res.json() as Promise<T>;
+}
+
 // ── Standings ────────────────────────────────────────────────────────────────
 
 export async function getDriverStandings(season?: number, round?: number): Promise<DriverStanding[]> {
@@ -257,7 +265,7 @@ export async function getSeasonDrivers(season?: number): Promise<Driver[]> {
 
 export async function getDriverProfile(driverId: string): Promise<DriverProfile | null> {
   const revalidate = 60; // 60s on frontend; backend Express handles Redis caching (24h)
-  return apiFetchNullable<DriverProfile>(`/api/drivers/${driverId}`, revalidate);
+  return apiFetchOr404<DriverProfile>(`/api/drivers/${driverId}`, revalidate);
 }
 
 // ── Constructors ─────────────────────────────────────────────────────────────

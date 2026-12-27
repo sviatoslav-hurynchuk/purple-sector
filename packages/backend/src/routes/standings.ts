@@ -1,5 +1,5 @@
 import { Router, Request, Response } from 'express';
-import { cache } from '../services/cache';
+import { cache, type SwrOptions } from '../services/cache';
 import type { DriverStanding, ConstructorStanding } from '../types/f1';
 import {
   getDriverStandings,
@@ -29,6 +29,33 @@ export interface EnrichedConstructorStandingsResponse {
   round?: string;
   standings: ConstructorStanding[];
   championship: ChampionshipClinchStatus | null;
+}
+
+type EnrichedStandings = EnrichedDriverStandingsResponse | EnrichedConstructorStandingsResponse;
+
+/** The title is checked only for the latest standings. Null there means the check failed. */
+function isTitleUnknown({ round, standings, championship }: EnrichedStandings): boolean {
+  return !round && standings.length > 0 && championship === null;
+}
+
+function standingsSoftTtl(season: string, data: EnrichedStandings): number {
+  if (data.standings.length === 0) return EMPTY_STANDINGS_TTL;
+  if (isTitleUnknown(data)) return CACHE_TTL.ONE_MINUTE;
+  if (season !== getCurrentSeason()) return CACHE_TTL.ONE_DAY;
+  return isRaceWeekend() ? CACHE_TTL.ONE_MINUTE : CACHE_TTL.FIVE_MINUTES;
+}
+
+/** Shared by the routes and the background refresher, which write the same keys. */
+export function standingsCacheOptions(season: string): SwrOptions<EnrichedStandings> {
+  return {
+    softTtlSeconds: (data) => standingsSoftTtl(season, data),
+    hardTtlSeconds: (data) => {
+      if (data.standings.length === 0) return CACHE_TTL.TEN_MINUTES;
+      return season === getCurrentSeason() ? CACHE_TTL.ONE_DAY : CACHE_TTL.ONE_WEEK;
+    },
+    // Stored standings without a title status would hide the champion for up to a day
+    shouldCache: (data) => !isTitleUnknown(data),
+  };
 }
 
 /**
@@ -80,7 +107,6 @@ export async function getEnrichedConstructorStandings(
  */
 router.get('/drivers', async (req: Request, res: Response) => {
   try {
-    const currentSeason = getCurrentSeason();
     const season = resolveCurrentSeason(req.query['season'] as string | undefined);
 
     const roundResult = parseRound(req.query['round']);
@@ -89,25 +115,16 @@ router.get('/drivers', async (req: Request, res: Response) => {
       return;
     }
 
-    const isCurrent = season === currentSeason;
-    const standardSoftTtl = isCurrent
-      ? (isRaceWeekend() ? CACHE_TTL.ONE_MINUTE : CACHE_TTL.FIVE_MINUTES)
-      : CACHE_TTL.ONE_DAY;
-    const standardHardTtl = isCurrent ? CACHE_TTL.ONE_DAY : CACHE_TTL.ONE_WEEK;
     const swrKey = `f1:swr:standings:drivers:${season}:${roundResult.value ?? 'latest'}`;
 
     const result = await cache.swr<EnrichedDriverStandingsResponse>(
       swrKey,
       () => getEnrichedDriverStandings(season, roundResult.value),
-      {
-        softTtlSeconds: (data) => (data.standings.length > 0 ? standardSoftTtl : EMPTY_STANDINGS_TTL),
-        hardTtlSeconds: (data) => (data.standings.length > 0 ? standardHardTtl : CACHE_TTL.TEN_MINUTES),
-      }
+      standingsCacheOptions(season)
     );
 
-    const hasData = result.data.standings.length > 0;
     res.setHeader('X-Cache-Status', result.status);
-    setCacheHeaders(res, hasData ? standardSoftTtl : EMPTY_STANDINGS_TTL);
+    setCacheHeaders(res, standingsSoftTtl(season, result.data));
     res.json(result.data);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unknown error';
@@ -122,7 +139,6 @@ router.get('/drivers', async (req: Request, res: Response) => {
  */
 router.get('/constructors', async (req: Request, res: Response) => {
   try {
-    const currentSeason = getCurrentSeason();
     const season = resolveCurrentSeason(req.query['season'] as string | undefined);
 
     const roundResult = parseRound(req.query['round']);
@@ -131,25 +147,16 @@ router.get('/constructors', async (req: Request, res: Response) => {
       return;
     }
 
-    const isCurrent = season === currentSeason;
-    const standardSoftTtl = isCurrent
-      ? (isRaceWeekend() ? CACHE_TTL.ONE_MINUTE : CACHE_TTL.FIVE_MINUTES)
-      : CACHE_TTL.ONE_DAY;
-    const standardHardTtl = isCurrent ? CACHE_TTL.ONE_DAY : CACHE_TTL.ONE_WEEK;
     const swrKey = `f1:swr:standings:constructors:${season}:${roundResult.value ?? 'latest'}`;
 
     const result = await cache.swr<EnrichedConstructorStandingsResponse>(
       swrKey,
       () => getEnrichedConstructorStandings(season, roundResult.value),
-      {
-        softTtlSeconds: (data) => (data.standings.length > 0 ? standardSoftTtl : EMPTY_STANDINGS_TTL),
-        hardTtlSeconds: (data) => (data.standings.length > 0 ? standardHardTtl : CACHE_TTL.TEN_MINUTES),
-      }
+      standingsCacheOptions(season)
     );
 
-    const hasData = result.data.standings.length > 0;
     res.setHeader('X-Cache-Status', result.status);
-    setCacheHeaders(res, hasData ? standardSoftTtl : EMPTY_STANDINGS_TTL);
+    setCacheHeaders(res, standingsSoftTtl(season, result.data));
     res.json(result.data);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unknown error';
