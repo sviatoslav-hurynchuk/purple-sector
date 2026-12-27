@@ -18,8 +18,12 @@ export const F1_HISTORICAL_BOUNDS = {
 export const JOLPICA_LIMITS = {
   /** Maximum concurrent in-flight HTTP requests to Jolpica */
   MAX_CONCURRENCY: 2,
-  /** Minimum interval in milliseconds between consecutive requests */
-  MIN_INTERVAL_MS: 120,
+  /** Minimum interval in milliseconds between requests. Jolpica allows 4 per second (and 500 per hour). */
+  MIN_INTERVAL_MS: 260,
   /** Maximum backlog queue capacity before rejecting excess calls */
   MAX_QUEUE_CAPACITY: 200,
+  /** Longest pause requested by a 429 that is waited out. During a longer one requests fail at once. */
+  MAX_PAUSE_WAIT_MS: 5_000,
+  /** Longest pause that is respected. The hourly limit is over by then. */
+  MAX_PAUSE_MS: 3_600_000,
 } as const;

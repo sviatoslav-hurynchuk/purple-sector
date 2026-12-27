@@ -360,6 +360,7 @@ The backend implements an asynchronous **Stale-While-Revalidate (SWR)** caching 
 - **Distributed Mutex Lock (`acquireLock`)**: Background revalidation executes under an atomic Redis lock (`SET f1:lock:revalidate:<key> 1 NX EX <ttl>`). Only one worker refreshes upstream, preventing duplicate upstream fetches across backend instances.
 - **Zero Cold-Start Latency**: First-time dashboard and modal loads avoid upstream network roundtrips entirely when warm.
 - **Upstream Rate Limit Shield**: Guarantees OpenF1's strict 3 req/sec threshold is never breached even under spikes of 500+ concurrent users.
+- **Jolpica Pause After a 429**: The backend sends nothing to Jolpica for the time given in `Retry-After`. Pauses up to 5 seconds are waited out; during a longer one requests fail at once instead of spending more of the hourly limit.
 - **Diagnostic Response Headers**:
   - `X-Cache-Status: HIT`: Returned directly from fresh cache (<3ms).
   - `X-Cache-Status: STALE`: Stale data returned immediately (<3ms); background revalidation triggered.

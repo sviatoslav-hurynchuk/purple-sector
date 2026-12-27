@@ -114,7 +114,7 @@ export function DriverProfileContent({ profile }: DriverProfileContentProps) {
         ? 'P1'
         : '—';
 
-  const careerDNFs = officialStats?.career?.dnfs ?? officialStats?.season?.dnfs ?? 0;
+  const careerDNFs = officialStats?.career?.dnfs ?? officialStats?.season?.dnfs;
   const placeOfBirth = officialStats?.bio?.placeOfBirth;
   const driverNumber = driver.permanentNumber;
 
@@ -446,7 +446,7 @@ export function DriverProfileContent({ profile }: DriverProfileContentProps) {
                 </div>
                 <div className="p-3 border-b border-r border-white/10 flex items-center justify-between">
                   <span className="text-zinc-400 uppercase text-[11px] font-bold">Retirements</span>
-                  <span className="font-bold text-zinc-300">{careerDNFs} DNFs</span>
+                  <span className="font-bold text-zinc-300">{careerDNFs === undefined ? '—' : `${careerDNFs} DNFs`}</span>
                 </div>
                 <div className="p-3 border-b border-r border-white/10 flex items-center justify-between">
                   <span className="text-zinc-400 uppercase text-[11px] font-bold">F1 Seasons</span>

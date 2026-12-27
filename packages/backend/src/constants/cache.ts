@@ -24,7 +24,7 @@ export const CACHE_TTL = {
   ONE_DAY: 86400,
   /** 7 days (1 week): Past season immutable schedules and lap archives */
   ONE_WEEK: 604800,
-  /** 30 days: Audio radio transcripts (immutable) */
+  /** 30 days: Audio radio transcripts, finished driver seasons and careers */
   THIRTY_DAYS: 86400 * 30,
 } as const;
 

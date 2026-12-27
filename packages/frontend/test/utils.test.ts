@@ -10,3 +10,8 @@ test('uses the first value of a repeated query parameter', () => {
 test('treats an empty list of values as a missing parameter', () => {
   expect(parseRound([])).toBeNull();
 });
+
+test('a season before the first championship becomes 1950', () => {
+  expect(parseYear('1949')).toBe(1950);
+  expect(parseYear('1950')).toBe(1950);
+});

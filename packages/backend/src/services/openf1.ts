@@ -635,6 +635,13 @@ export async function getRaceSessionData(
       if (jolpicaTimeout) clearTimeout(jolpicaTimeout);
     });
 
+    const failedParts: unknown[] = [];
+    const orEmpty = <T>(part: Promise<T[]>): Promise<T[]> =>
+      part.catch((err: unknown) => {
+        failedParts.push(err);
+        return [];
+      });
+
     // Fetch driver map, raw OpenF1 data, and bounded Jolpica results in parallel via throttled queue
     const [
       driverMap,
@@ -648,13 +655,13 @@ export async function getRaceSessionData(
       jolpicaResult,
     ] = await Promise.all([
       buildDriverMap(sessionKey),
-      getOpenF1Drivers(sessionKey).catch(() => []),
-      getOpenF1Stints(sessionKey).catch(() => []),
-      getOpenF1RaceControlEvents(sessionKey).catch(() => []),
-      getOpenF1Weather(sessionKey).catch(() => []),
-      getOpenF1Laps(sessionKey).catch(() => []),
-      getOpenF1Pit(sessionKey).catch(() => []),
-      getOpenF1TeamRadio(sessionKey).catch(() => []),
+      orEmpty(getOpenF1Drivers(sessionKey)),
+      orEmpty(getOpenF1Stints(sessionKey)),
+      orEmpty(getOpenF1RaceControlEvents(sessionKey)),
+      orEmpty(getOpenF1Weather(sessionKey)),
+      orEmpty(getOpenF1Laps(sessionKey)),
+      orEmpty(getOpenF1Pit(sessionKey)),
+      orEmpty(getOpenF1TeamRadio(sessionKey)),
       boundedJolpica,
     ]);
 
@@ -664,6 +671,10 @@ export async function getRaceSessionData(
       Array.isArray(jolpicaResult.Results) &&
       jolpicaResult.Results.length > 0
     );
+
+    // A finished race is stored for a day, so a missing part is an error. The parts that loaded stay cached for the retry.
+    const isFinished = hasResults || Number(s) < new Date().getFullYear();
+    if (isFinished && failedParts.length > 0) throw failedParts[0];
 
     // 3. Map all data via pure transformation mappers
     const stints: TireStint[] = mapStints(rawStints, driverMap);

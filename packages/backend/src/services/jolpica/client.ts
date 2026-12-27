@@ -13,6 +13,8 @@ export const BASE_URL = DEFAULT_URLS.JOLPICA_BASE;
 export const TTL = {
   SCHEDULE_CURRENT: CACHE_TTL.SIX_HOURS,
   SCHEDULE_PAST: CACHE_TTL.ONE_DAY,
+  /** A driver's result in a finished season and the totals of a finished career */
+  FINISHED_SEASON: CACHE_TTL.THIRTY_DAYS,
   RACE_WITH_RESULTS: CACHE_TTL.ONE_DAY,
   PIT_STOPS: CACHE_TTL.ONE_DAY,
   LAPS: CACHE_TTL.ONE_DAY,
@@ -53,6 +55,34 @@ const MAX_JOLPICA_CONCURRENCY = JOLPICA_LIMITS.MAX_CONCURRENCY;
 const MIN_JOLPICA_INTERVAL_MS = JOLPICA_LIMITS.MIN_INTERVAL_MS;
 const MAX_JOLPICA_QUEUE_CAPACITY = JOLPICA_LIMITS.MAX_QUEUE_CAPACITY;
 let nextScheduledJolpicaTime = 0;
+/** After a 429 nothing is sent until this time. */
+let jolpicaPausedUntil = 0;
+
+/** Remembers the pause Jolpica asks for. Returns false when the answer does not name one. */
+function pauseJolpica(res: Response): boolean {
+  const seconds = Number(res.headers.get('retry-after'));
+  if (!(seconds > 0)) return false;
+  const pauseMs = Math.min(seconds * 1000, JOLPICA_LIMITS.MAX_PAUSE_MS);
+  jolpicaPausedUntil = Math.max(jolpicaPausedUntil, Date.now() + pauseMs);
+  console.warn(`[Jolpica] Rate limit reached, no requests for ${Math.round(pauseMs / 1000)}s.`);
+  return true;
+}
+
+/**
+ * Waits out a short pause and throws during a long one. The pause is checked again after waiting, because
+ * another request can extend it. Each waiting request takes its own slot, so they do not leave all at once.
+ */
+async function waitForJolpicaPause(url: string): Promise<void> {
+  for (let now = Date.now(); now < jolpicaPausedUntil; now = Date.now()) {
+    const pauseMs = jolpicaPausedUntil - now;
+    if (pauseMs > JOLPICA_LIMITS.MAX_PAUSE_WAIT_MS) {
+      throw new Error(`Jolpica API error: 429, paused for ${Math.ceil(pauseMs / 1000)}s — ${url}`);
+    }
+    const slot = Math.max(jolpicaPausedUntil, nextScheduledJolpicaTime);
+    nextScheduledJolpicaTime = slot + MIN_JOLPICA_INTERVAL_MS;
+    await new Promise((r) => setTimeout(r, slot - now));
+  }
+}
 
 function enqueueJolpicaRequest(
   url: string,
@@ -87,11 +117,14 @@ function processJolpicaQueue(): void {
     try {
       let lastError: unknown;
       for (let attempt = 0; attempt <= item.retries; attempt++) {
+        await waitForJolpicaPause(item.url);
         try {
           const signal = AbortSignal.timeout(item.timeoutMs);
           const res = await fetch(item.url, { ...item.options, signal });
+          const paused = res.status === 429 && pauseJolpica(res);
           if ((res.status === 429 || res.status >= 500) && attempt < item.retries) {
             await res.body?.cancel().catch(() => {});
+            if (paused) continue;
             const backoff = 700 * Math.pow(1.5, attempt) + Math.random() * 200;
             console.warn(
               `[Jolpica] HTTP ${res.status} for ${item.url}. Backing off ${Math.round(backoff)}ms (attempt ${attempt + 1}/${item.retries})...`
@@ -111,6 +144,8 @@ function processJolpicaQueue(): void {
         }
       }
       item.reject(lastError ?? new Error(`Failed to fetch ${item.url}`));
+    } catch (err) {
+      item.reject(err);
     } finally {
       activeJolpicaCount--;
       processJolpicaQueue();

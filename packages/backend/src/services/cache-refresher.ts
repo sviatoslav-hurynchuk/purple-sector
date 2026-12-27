@@ -2,7 +2,7 @@ import { cache } from './cache';
 import { CACHE_TTL, CACHE_LOCK } from '../constants';
 import { getCurrentSeason, isRaceWeekend } from '../utils/season';
 import { getNextRace, getRaceSchedule } from './jolpica/races';
-import { getEnrichedDriverStandings, getEnrichedConstructorStandings } from '../routes/standings';
+import { getEnrichedDriverStandings, getEnrichedConstructorStandings, standingsCacheOptions } from '../routes/standings';
 import { enrichRaceWithScheduleOverrides } from './schedule-detector';
 
 /**
@@ -121,16 +121,7 @@ class CacheRefresherService {
         await cache.swr(
           `f1:swr:standings:drivers:${currentSeason}:latest`,
           () => getEnrichedDriverStandings(currentSeason),
-          {
-            softTtlSeconds: (data) =>
-              data.standings.length > 0
-                ? isRaceWeekend()
-                  ? CACHE_TTL.ONE_MINUTE
-                  : CACHE_TTL.FIVE_MINUTES
-                : CACHE_TTL.FIVE_MINUTES,
-            hardTtlSeconds: (data) =>
-              data.standings.length > 0 ? CACHE_TTL.ONE_DAY : CACHE_TTL.TEN_MINUTES,
-          }
+          standingsCacheOptions(currentSeason)
         );
       } catch (err) {
         console.warn(
@@ -144,16 +135,7 @@ class CacheRefresherService {
         await cache.swr(
           `f1:swr:standings:constructors:${currentSeason}:latest`,
           () => getEnrichedConstructorStandings(currentSeason),
-          {
-            softTtlSeconds: (data) =>
-              data.standings.length > 0
-                ? isRaceWeekend()
-                  ? CACHE_TTL.ONE_MINUTE
-                  : CACHE_TTL.FIVE_MINUTES
-                : CACHE_TTL.FIVE_MINUTES,
-            hardTtlSeconds: (data) =>
-              data.standings.length > 0 ? CACHE_TTL.ONE_DAY : CACHE_TTL.TEN_MINUTES,
-          }
+          standingsCacheOptions(currentSeason)
         );
       } catch (err) {
         console.warn(

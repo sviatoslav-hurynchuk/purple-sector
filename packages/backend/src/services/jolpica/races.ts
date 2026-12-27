@@ -104,11 +104,12 @@ export async function getRaceResult(
         return null;
       }
 
-      // 2. Fetch results, sprint, and qualifying in parallel (optional sub-requests)
+      // 2. Fetch results, sprint, and qualifying in parallel. Sessions that were not held are empty lists,
+      //    so an error is a real failure and must not be stored as a race without that session.
       const [resultsRes, sprintRes, qualyRes] = await Promise.all([
-        jolpicaFetch<JolpicaRaceResultsResponse>(`/${s}/${r}/results`).catch(() => null),
-        jolpicaFetch<JolpicaResponse<'RaceTable', { season: string; round?: string; Races: RaceResult[] }>>(`/${s}/${r}/sprint`).catch(() => null),
-        jolpicaFetch<JolpicaResponse<'RaceTable', { season: string; round?: string; Races: { QualifyingResults?: QualifyingResultEntry[] }[] }>>(`/${s}/${r}/qualifying`).catch(() => null),
+        jolpicaFetch<JolpicaRaceResultsResponse>(`/${s}/${r}/results`),
+        jolpicaFetch<JolpicaResponse<'RaceTable', { season: string; round?: string; Races: RaceResult[] }>>(`/${s}/${r}/sprint`),
+        jolpicaFetch<JolpicaResponse<'RaceTable', { season: string; round?: string; Races: { QualifyingResults?: QualifyingResultEntry[] }[] }>>(`/${s}/${r}/qualifying`),
       ]);
 
       const resultsRace = resultsRes?.MRData.RaceTable.Races[0];
