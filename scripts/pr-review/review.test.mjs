@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { SUMMARY_MARKER, run } from './review.mjs';
+import { SUMMARY_MARKER, logLine, run } from './review.mjs';
 
 const PATCH = '@@ -10,3 +10,4 @@ function points() {\n const a = 1;\n-const b = 2;\n+const b = 3;\n+const c = 4;\n return a;';
 const FINDING = { path: 'src/points.ts', line: 11, severity: 'high', title: 'Wrong points', scenario: 'A sprint win gives 3', fix: 'Use 8' };
@@ -23,9 +23,11 @@ async function review({ files, comments = [], reviewComments = [], models = [], 
     const method = init.method ?? 'GET';
     if (hostname === 'openrouter.ai') {
       prompts.push(body);
-      const next = queue.shift();
+      const next = queue.shift() ?? { status: 503, body: { error: { message: 'down' } } };
       if (next instanceof Error) throw next;
-      return json(next.body ?? next, next.status ?? 200);
+      clock += next.tookMs ?? 0;
+      if (next.html) return new Response(next.html, { status: next.status, headers: next.headers });
+      return new Response(JSON.stringify(next.body ?? next), { status: next.status ?? 200, headers: next.headers });
     }
     const page = Number(searchParams.get('page') ?? 1);
     const paged = (items) => json(items.slice((page - 1) * 100, page * 100));
@@ -41,12 +43,21 @@ async function review({ files, comments = [], reviewComments = [], models = [], 
   };
 
   const warnings = [];
+  const logs = [];
+  const waits = [];
+  let clock = 0;
   await run({
     env: { GITHUB_REPOSITORY: 'me/repo', GITHUB_TOKEN: 'gh', PR_NUMBER: '7', OPENROUTER_API_KEY: 'key', ...env },
     fetch,
     warn: (message) => warnings.push(message),
+    log: (message) => logs.push(message),
+    wait: async (ms) => {
+      waits.push(ms);
+      clock += ms;
+    },
+    now: () => clock,
   });
-  return { prompts, posted, warnings, summary: posted.created[0] ?? posted.updated[0]?.body };
+  return { prompts, posted, warnings, logs, waits, summary: posted.created[0] ?? posted.updated[0]?.body };
 }
 
 test('posts a finding on its line and a summary naming the commit and model', async () => {
@@ -244,4 +255,103 @@ test('finds the JSON after prose that contains braces', async () => {
 
 test('refuses a pull request from a fork', async () => {
   await assert.rejects(review({ headRepo: 'stranger/repo' }), /fork/);
+});
+
+const ONE_MODEL = { REVIEW_MODELS: 'a/one:free' };
+const DONE = answer({ summary: 'Done.', findings: [] });
+const busy = (headers) => ({ status: 429, headers, body: { error: { message: 'Provider returned error', metadata: { provider_name: 'Decart', raw: 'queue full' } } } });
+
+for (const [name, failure] of [
+  ['busy', busy()],
+  ['unreachable', new TypeError('fetch failed')],
+  ['too slow', new DOMException('timed out', 'TimeoutError')],
+  ['cut off', answer('{', 'length')],
+]) {
+  test(`comes back to a model that was ${name}, asking for less reasoning`, async () => {
+    const { prompts, waits, summary } = await review({ env: ONE_MODEL, models: [failure, DONE] });
+    assert.match(summary, /Done\./);
+    assert.deepEqual(prompts.map((prompt) => prompt.reasoning.effort), ['high', 'low']);
+    assert.equal(waits.length, 1);
+  });
+}
+
+test('tries every model once before coming back to a busy one', async () => {
+  const { prompts } = await review({ env: { REVIEW_MODELS: 'a/one:free,b/two:free' }, models: [busy(), busy(), DONE] });
+  assert.deepEqual(prompts.map((prompt) => prompt.model), ['a/one:free', 'b/two:free', 'a/one:free']);
+});
+
+test('does not come back to a model that does not exist', async () => {
+  const gone = { status: 404, body: { error: { message: 'gone' } } };
+  const { prompts, waits } = await review({ env: ONE_MODEL, models: [gone, DONE] });
+  assert.equal(prompts.length, 1);
+  assert.equal(waits.length, 0);
+});
+
+test('waits as long as the provider asks', async () => {
+  const { waits } = await review({ env: ONE_MODEL, models: [busy({ 'Retry-After': '90' }), DONE] });
+  assert.deepEqual(waits, [90_000]);
+});
+
+test('gives up at once when the daily limit resets after the review would have to end', async () => {
+  const spent = busy({ 'X-RateLimit-Reset': String(5 * 60 * 60 * 1000) });
+  const { prompts, waits, summary } = await review({ env: { REVIEW_MODELS: 'a/one:free,b/two:free' }, models: [spent, spent, DONE] });
+  assert.equal(prompts.length, 2);
+  assert.equal(waits.length, 0);
+  assert.match(summary, /not reviewed/);
+});
+
+test('does not make a ready model wait for a busy one', async () => {
+  const { prompts, waits } = await review({
+    env: { REVIEW_MODELS: 'a/one:free,b/two:free' },
+    models: [busy({ 'Retry-After': '600' }), answer('not json'), DONE],
+  });
+  assert.equal(prompts.at(-1).model, 'b/two:free');
+  assert.ok(waits[0] < 60_000);
+});
+
+test('does not sleep past its own deadline', async () => {
+  const slow = { ...busy(), tookMs: 26.8 * 60 * 1000 };
+  const { waits, summary } = await review({ env: ONE_MODEL, models: [slow, DONE] });
+  assert.equal(waits.length, 0);
+  assert.match(summary, /not reviewed/);
+});
+
+test('uses the status of an error page that is not JSON', async () => {
+  const { prompts, logs } = await review({ env: ONE_MODEL, models: [{ status: 403, html: '<html>blocked' }, DONE] });
+  assert.equal(prompts.length, 1);
+  assert.match(logs.join('\n'), /403/);
+});
+
+test('posts a finding once when the model lists it twice', async () => {
+  const { posted } = await review({ models: [answer({ summary: 's', findings: [FINDING, FINDING] })] });
+  assert.equal(posted.reviews[0].comments.length, 1);
+});
+
+test('does not repeat an outdated comment, which GitHub returns without a line', async () => {
+  const { posted } = await review({
+    reviewComments: [{ user: BOT, path: 'src/points.ts', line: null, body: '**High: Wrong points**' }],
+    models: [answer({ summary: 's', findings: [FINDING] })],
+  });
+  assert.equal(posted.reviews.length, 0);
+});
+
+test('keeps the summary within the size GitHub accepts', async () => {
+  const findings = Array.from({ length: 60 }, (_, i) => ({ ...FINDING, line: 400 + i, scenario: 'x'.repeat(30_000) }));
+  const { summary } = await review({ models: [answer({ summary: 's', findings })] });
+  assert.ok(summary.length <= 65_536, String(summary.length));
+  assert.match(summary, /z-ai\/glm-5\.3:free/);
+});
+
+test('logs the review, so it survives a failure to publish it', async () => {
+  const { logs } = await review({ models: [answer({ summary: 's', findings: [FINDING] })] });
+  assert.match(logs.join('\n'), /A sprint win gives 3/);
+});
+
+test('logs which provider failed and why', async () => {
+  const { logs } = await review({ env: ONE_MODEL, models: [busy(), DONE] });
+  assert.match(logs.join('\n'), /a\/one:free.*429.*Decart.*queue full/);
+});
+
+test('logged text cannot run a workflow command', () => {
+  assert.doesNotMatch(logLine('a\n::error::x ##[error]y'), /\n|##\[/);
 });

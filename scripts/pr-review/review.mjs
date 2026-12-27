@@ -5,13 +5,30 @@ import { pathToFileURL } from 'node:url';
 
 export const SUMMARY_MARKER = '<!-- ai-review-summary -->';
 
-const DEFAULT_MODELS = ['z-ai/glm-5.3:free', 'particle-ai/particle-1:free', 'nvidia/nemotron-3-ultra-550b-a55b:free'];
+// Tried in this order. Each comes from a different provider, because free providers are often busy or down.
+const DEFAULT_MODELS = [
+  'z-ai/glm-5.3:free',
+  'particle-ai/particle-1:free',
+  'prime-intellect/intellect-4:free',
+  'nvidia/nemotron-3.5-lightning:free',
+];
 const BOT_LOGIN = 'github-actions[bot]';
-const MODEL_TIMEOUT_MS = 7 * 60 * 1000;
+const MODEL_TIMEOUT_MS = 6 * 60 * 1000;
+// Must stay below timeout-minutes in ai-review.yml, so that a failed review is still reported.
+const TOTAL_TIMEOUT_MS = 27 * 60 * 1000;
+const MIN_ATTEMPT_MS = 30 * 1000;
+// GitHub rejects comments above 65,536 characters.
+const MAX_COMMENT_CHARS = 60_000;
+const MAX_FIELD_CHARS = 2_000;
 const GITHUB_TIMEOUT_MS = 30 * 1000;
 // Reasoning counts towards this limit, and GLM 5.3 reasons at "max" effort unless told otherwise.
 const MAX_OUTPUT_TOKENS = 64_000;
-const REASONING_EFFORT = 'high';
+// One round over the models per entry. Later rounds ask for less reasoning, which is faster and shorter.
+const ROUNDS = [
+  { effort: 'high', waitMs: 0 },
+  { effort: 'low', waitMs: 45 * 1000 },
+  { effort: 'low', waitMs: 120 * 1000 },
+];
 const MAX_DIFF_CHARS = 250_000;
 const MAX_CONTENT_CHARS = 150_000;
 const SKIPPED_FILES = /(^|\/)(pnpm-lock\.yaml|skills-lock\.json|node_modules|dist|build|\.next)(\/|$)|^(\.agents|floorplan)\/|\.(svg|map|snap)$/;
@@ -60,7 +77,7 @@ function numberPatch(patch) {
 
 /** Stops model text from notifying people or passing for one of the script's own markers. */
 function safe(text) {
-  return String(text ?? '').replaceAll('@', '@\u200b').replaceAll('<!--', '&lt;!--').trim();
+  return String(text ?? '').slice(0, MAX_FIELD_CHARS).replaceAll('@', '@\u200b').replaceAll('<!--', '&lt;!--').trim();
 }
 
 /** Finds the review object even when the model wraps it in prose or a code fence. */
@@ -113,20 +130,90 @@ function resolveModels(env) {
   return models;
 }
 
-async function askModel({ model, messages, apiKey, fetch }) {
+class ModelError extends Error {
+  constructor(message, { status, retryAt = 0 }) {
+    super(message);
+    // A 4xx means the request or the model is wrong, except for a timeout (408) and a busy provider (429).
+    this.permanent = status >= 400 && status < 500 && status !== 408 && status !== 429;
+    this.retryAt = retryAt;
+  }
+}
+
+/** Reads when the provider allows another request, as a timestamp, or 0 when it does not say. */
+function readRetryTime(headers, now) {
+  const seconds = Number(headers.get('retry-after'));
+  if (seconds > 0) return now() + seconds * 1000;
+  return Number(headers.get('x-ratelimit-reset')) || 0;
+}
+
+async function askModel({ model, effort, timeoutMs, messages, apiKey, fetch, now }) {
   const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
     method: 'POST',
     headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model, messages, max_tokens: MAX_OUTPUT_TOKENS, reasoning: { effort: REASONING_EFFORT } }),
-    signal: AbortSignal.timeout(MODEL_TIMEOUT_MS),
+    body: JSON.stringify({ model, messages, max_tokens: MAX_OUTPUT_TOKENS, reasoning: { effort } }),
+    signal: AbortSignal.timeout(timeoutMs),
   });
-  const body = await response.json();
+  const text = await response.text();
+  let body = {};
+  try {
+    body = JSON.parse(text);
+  } catch {
+    if (response.ok) throw new Error('the response is not JSON');
+  }
   const choice = body.choices?.[0];
   // OpenRouter can report a provider failure with status 200.
   const error = body.error ?? choice?.error;
-  if (!response.ok || error) throw new Error(`HTTP ${response.status}: ${error?.message ?? 'no details'}`);
+  if (!response.ok || error) {
+    const status = response.ok ? Number(error.code) || 502 : response.status;
+    const { provider_name: provider, raw } = error?.metadata ?? {};
+    const details = [error?.message ?? 'no details', provider, raw && String(raw).slice(0, 300)].filter(Boolean);
+    throw new ModelError(`HTTP ${status}: ${details.join(' | ')}`, {
+      status,
+      retryAt: readRetryTime(response.headers, now),
+    });
+  }
   if (choice?.finish_reason === 'length') throw new Error('the answer was cut off');
   return parseReview(choice?.message?.content ?? '');
+}
+
+/** Tries the models in order, then comes back to those that failed for a temporary reason. */
+async function askModels({ models, messages, apiKey, fetch, wait, now, log }) {
+  const lastStart = now() + TOTAL_TIMEOUT_MS - MIN_ATTEMPT_MS;
+  let candidates = models.map((model) => ({ model, readyAt: 0 }));
+  for (const { effort, waitMs } of ROUNDS) {
+    const roundAt = now() + waitMs;
+    candidates = candidates
+      .map(({ model, readyAt }) => ({ model, readyAt: Math.max(readyAt, roundAt) }))
+      .filter(({ readyAt }) => readyAt <= lastStart);
+    if (candidates.length === 0) return null;
+    const pause = Math.min(...candidates.map(({ readyAt }) => readyAt)) - now();
+    if (pause > 0) {
+      log(`Waiting ${Math.round(pause / 1000)} s before trying again.`);
+      await wait(pause);
+    }
+    const next = [];
+    for (const candidate of candidates) {
+      const startedAt = now();
+      if (startedAt > lastStart) return null;
+      if (candidate.readyAt > startedAt) {
+        next.push(candidate);
+        continue;
+      }
+      const { model } = candidate;
+      const seconds = () => Math.round((now() - startedAt) / 1000);
+      try {
+        const timeoutMs = Math.min(MODEL_TIMEOUT_MS, lastStart + MIN_ATTEMPT_MS - startedAt);
+        const review = await askModel({ model, effort, timeoutMs, messages, apiKey, fetch, now });
+        log(`${model} (${effort} effort) answered in ${seconds()} s.`);
+        return { review, model };
+      } catch (error) {
+        log(`${model} (${effort} effort) failed after ${seconds()} s: ${error.message}`);
+        if (!error.permanent) next.push({ model, readyAt: error.retryAt ?? 0 });
+      }
+    }
+    candidates = next;
+  }
+  return null;
 }
 
 function createGitHub({ env, fetch }) {
@@ -204,7 +291,7 @@ async function buildPrompt({ github, pull, shown, earlier, previousSummary, warn
 const heading = (finding) => `**${finding.severity[0].toUpperCase()}${finding.severity.slice(1)}: ${safe(finding.title)}**`;
 const describe = (finding) => `${heading(finding)}\n\n${safe(finding.scenario)}\n\n**Fix:** ${safe(finding.fix)}`;
 
-export async function run({ env, fetch, warn }) {
+export async function run({ env, fetch, warn, log, wait, now = Date.now }) {
   if (!env.OPENROUTER_API_KEY) {
     warn('OPENROUTER_API_KEY is not set, so the review was skipped.');
     return;
@@ -230,7 +317,8 @@ export async function run({ env, fetch, warn }) {
     (comment) => comment.user?.login === BOT_LOGIN && comment.body?.startsWith(SUMMARY_MARKER),
   );
 
-  const save = async (body) => {
+  const save = async (text) => {
+    const body = text.length > MAX_COMMENT_CHARS ? `${text.slice(0, MAX_COMMENT_CHARS)}\n\nCut here: see the workflow log.` : text;
     if (previous) await github.json(`/issues/comments/${previous.id}`, { method: 'PATCH', body: { body } });
     else await github.json(`/issues/${number}/comments`, { method: 'POST', body: { body } });
   };
@@ -253,21 +341,10 @@ export async function run({ env, fetch, warn }) {
     { role: 'system', content: SYSTEM_PROMPT },
     { role: 'user', content: await buildPrompt({ github, pull, shown, earlier, previousSummary: previous?.body, warn }) },
   ];
-  let review;
-  let usedModel;
-  const failures = [];
-  for (const model of models) {
-    try {
-      review = await askModel({ model, messages, apiKey: env.OPENROUTER_API_KEY, fetch });
-      usedModel = model;
-      break;
-    } catch (error) {
-      failures.push(`${model}: ${error.message}`);
-    }
-  }
-  if (!review) {
+  const result = await askModels({ models, messages, apiKey: env.OPENROUTER_API_KEY, fetch, wait, now, log });
+  if (!result) {
     // Provider messages stay in the workflow log and out of the public comment.
-    warn(`No model answered. ${failures.join('; ')}`);
+    warn('No model gave a usable answer, so there is no review. The reasons are in the log above.');
     const notice = `> Commit ${commit} was not reviewed: no model gave a usable answer. See the workflow log.`;
     if (previous) {
       // Keep the last real result: it may be the only record of problems outside the changed lines.
@@ -277,19 +354,22 @@ export async function run({ env, fetch, warn }) {
     return;
   }
 
+  const { review, model: usedModel } = result;
+  // Kept in the log in case publishing fails.
+  log(JSON.stringify(review));
   const diffs = new Map(shown.map((file) => [file.path, file.commentable]));
   const known = review.findings
     .map((finding) => ({ ...finding, path: matchPath(finding.path, diffs) }))
     .filter((finding) => finding.path);
   const discarded = review.total - known.length;
-  const inline = known.filter((finding) => diffs.get(finding.path).has(finding.line));
-  const detailed = known.filter((finding) => !inline.includes(finding));
+  const isSame = (a, b) => a.path === b.path && a.line === b.line && a.title === b.title;
+  const unique = known.filter((finding, index) => known.findIndex((other) => isSame(finding, other)) === index);
+  const inline = unique.filter((finding) => diffs.get(finding.path).has(finding.line));
+  const detailed = unique.filter((finding) => !inline.includes(finding));
+  // Lines are not compared: they move with every push, and GitHub drops them from outdated comments.
   const fresh = inline.filter(
     (finding) =>
-      !earlier.some(
-        (comment) =>
-          comment.path === finding.path && comment.line === finding.line && comment.body.includes(safe(finding.title)),
-      ),
+      !earlier.some((comment) => comment.path === finding.path && comment.body.includes(safe(finding.title))),
   );
 
   if (fresh.length > 0) {
@@ -315,21 +395,28 @@ export async function run({ env, fetch, warn }) {
   }
 
   const place = (finding) => `\`${finding.path}${finding.line > 0 ? `:${finding.line}` : ''}\``;
-  const lines = [safe(review.summary)];
-  if (known.length > 0) lines.push(known.map((finding) => `- ${heading(finding)} (${place(finding)})`).join('\n'));
+  const lines = [`Commit ${commit}, model \`${usedModel}\`. A free model wrote this: check each point before acting on it.`];
+  lines.push(safe(review.summary));
+  if (unique.length > 0) lines.push(unique.map((finding) => `- ${heading(finding)} (${place(finding)})`).join('\n'));
   else if (discarded === 0) lines.push('No new problems found.');
   if (discarded > 0) lines.push(`${discarded} finding(s) discarded: no title, or not about a file shown to the model.`);
   if (detailed.length > 0) {
     lines.push('### Details not posted inline', ...detailed.map((finding) => `${place(finding)}\n\n${describe(finding)}`));
   }
-  lines.push(`Commit ${commit}, model \`${usedModel}\`. A free model wrote this: check each point before acting on it.`);
   await publish(lines);
+}
+
+/** Keeps provider text on one line and free of workflow commands, which the runner would execute. */
+export function logLine(message) {
+  return message.replace(/[\r\n]+/g, ' ').replaceAll('##[', '# #[');
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   await run({
     env: process.env,
     fetch: globalThis.fetch,
+    wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    log: (message) => console.log(` ${logLine(message)}`),
     warn: (message) => console.log(`::warning::${message.replaceAll('%', '%25').replace(/\r?\n/g, ' ')}`),
   });
 }
