@@ -10,13 +10,18 @@ import { getConstructorChampionshipStatus, getDriverChampionshipStatus } from '.
 import { stubFetch } from './helpers';
 
 let restore = () => {};
+let clock: NodeJS.Timeout | undefined;
 beforeEach(() => cache.flush('f1:*'));
 afterEach(() => {
   restore();
+  clearInterval(clock);
   mock.timers.reset();
 });
-// Always forward: the Jolpica queue schedules requests by this clock
-const setDate = (iso: string) => mock.timers.enable({ apis: ['Date'], now: new Date(iso) });
+// Always forward and never standing still: the Jolpica queue schedules requests by this clock
+const setDate = (iso: string) => {
+  mock.timers.enable({ apis: ['Date'], now: new Date(iso) });
+  clock = setInterval(() => mock.timers.tick(100), 10);
+};
 
 const person = (driverId: string, givenName: string, familyName: string) => ({ driverId, givenName, familyName });
 const SENNA = person('senna', 'Ayrton', 'Senna');
@@ -190,4 +195,52 @@ test('Audi is described by its own page, not by the Sauber one', async () => {
   const profile = await getConstructorProfile('audi');
   assert.equal(profile?.meta.fullName, 'Audi Revolut F1 Team');
   assert.equal(profile?.meta.teamPrincipal, 'Mattia Binotto');
+});
+
+/** Counts the career and season requests sent for Senna since the last call. */
+function countSennaRequests(): () => number {
+  const stubbed = globalThis.fetch;
+  let count = 0;
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0]) => {
+    if (/senna\/(results|grid|races|driverStandings)/.test(String(input))) count++;
+    return stubbed(input);
+  }) as typeof fetch;
+  return () => {
+    const seen = count;
+    count = 0;
+    return seen;
+  };
+}
+
+test('the finished career of a retired driver is not requested again for a month', async () => {
+  setDate('2027-02-01T12:00:00Z');
+  restore = stubFetch(SENNA_ROUTES);
+  const requests = countSennaRequests();
+  await getDriverProfile('senna');
+  assert.equal(requests(), 8, '4 seasons and 4 career totals');
+  mock.timers.setTime(Date.parse('2027-02-28T12:00:00Z'));
+  const profile = await getDriverProfile('senna');
+  assert.equal(requests(), 0);
+  assert.equal(profile?.careerStats.poles, 65);
+  assert.equal(profile?.careerStats.podiums, profile!.careerStats.wins + 23 + 16);
+});
+
+test('an answer without a number is an error, not a stored career total', async () => {
+  setDate('2027-03-20T12:00:00Z');
+  restore = stubFetch([[/drivers\/senna\/grid/, { MRData: {} }], ...SENNA_ROUTES]);
+  await assert.rejects(getDriverProfile('senna'));
+});
+
+test('a comeback late in the year is counted after New Year, despite the stored career totals', async () => {
+  setDate('2027-12-10T12:00:00Z');
+  restore = stubFetch(SENNA_ROUTES);
+  await getDriverProfile('senna');
+  restore();
+  mock.timers.setTime(Date.parse('2028-01-05T12:00:00Z'));
+  restore = stubFetch([
+    [/drivers\/senna\/seasons/, seasons('1988', '1989', '1990', '1991', '2027')],
+    [/drivers\/senna\/races\.json/, total(163)],
+    ...SENNA_ROUTES,
+  ]);
+  assert.equal((await getDriverProfile('senna'))?.careerStats.totalRaces, 163);
 });

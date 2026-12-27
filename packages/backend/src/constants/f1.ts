@@ -22,4 +22,8 @@ export const JOLPICA_LIMITS = {
   MIN_INTERVAL_MS: 260,
   /** Maximum backlog queue capacity before rejecting excess calls */
   MAX_QUEUE_CAPACITY: 200,
+  /** Longest pause requested by a 429 that is waited out. During a longer one requests fail at once. */
+  MAX_PAUSE_WAIT_MS: 5_000,
+  /** Longest pause that is respected. The hourly limit is over by then. */
+  MAX_PAUSE_MS: 3_600_000,
 } as const;

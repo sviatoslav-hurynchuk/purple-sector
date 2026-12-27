@@ -30,11 +30,20 @@ export type JolpicaDriversResponse = JolpicaResponse<'DriverTable', DriverTable>
 
 type CareerTotals = Pick<DriverCareerStats, 'podiums' | 'poles' | 'totalRaces'>;
 
-/** Career totals counted by Jolpica, for drivers without a formula1.com page. */
-async function getJolpicaCareerTotals(driverId: string, wins: number): Promise<CareerTotals> {
+interface CareerCounts {
+  seconds: number;
+  thirds: number;
+  poles: number;
+  totalRaces: number;
+}
+
+/** Career counts from Jolpica, for drivers without a formula1.com page. */
+async function fetchCareerCounts(driverId: string): Promise<CareerCounts> {
   const count = async (path: string) => {
     const res = await jolpicaFetch<JolpicaResponse<'RaceTable', unknown>>(`/drivers/${driverId}/${path}.json?limit=1`);
-    return parseInt(res.MRData.total, 10);
+    const total = parseInt(res.MRData.total, 10);
+    if (Number.isNaN(total)) throw new Error(`Jolpica sent no total for ${driverId}/${path}`);
+    return total;
   };
   const [seconds, thirds, poles, totalRaces] = await Promise.all([
     count('results/2'),
@@ -42,6 +51,18 @@ async function getJolpicaCareerTotals(driverId: string, wins: number): Promise<C
     count('grid/1/results'),
     count('races'),
   ]);
+  return { seconds, thirds, poles, totalRaces };
+}
+
+/**
+ * A career that ended before this season no longer changes, so its counts are kept for a month.
+ * The last season is part of the key: a driver who comes back gets new counts.
+ */
+async function getJolpicaCareerTotals(driverId: string, wins: number, lastSeason?: string): Promise<CareerTotals> {
+  const isOver = lastSeason !== undefined && lastSeason < getCurrentSeason();
+  const { seconds, thirds, poles, totalRaces } = isOver
+    ? await cachedFetch(`f1:driver:${driverId}:career:${lastSeason}`, TTL.FINISHED_SEASON, () => fetchCareerCounts(driverId))
+    : await fetchCareerCounts(driverId);
   return { podiums: wins + seconds + thirds, poles, totalRaces };
 }
 
@@ -190,7 +211,7 @@ export async function getDriverProfile(driverId: string): Promise<DriverProfile 
               `f1:driver:${id}:standing:${seasonYear}`,
               (standing) => {
                 if (!standing) return 60; // Do not permanently cache null
-                return isCurrent ? 3600 : TTL.SCHEDULE_PAST;
+                return isCurrent ? 3600 : TTL.FINISHED_SEASON;
               },
               async () => {
                 const res = await jolpicaFetch<JolpicaStandingsResponse>(
@@ -349,7 +370,7 @@ export async function getDriverProfile(driverId: string): Promise<DriverProfile 
       const official = officialStats?.career;
       const totals: CareerTotals = official
         ? { podiums: official.podiums, poles: official.polePositions, totalRaces: official.grandsPrixEntered }
-        : ((await getJolpicaCareerTotals(id, wins).catch(nullIfFallback)) ?? { podiums: 0, poles: 0, totalRaces: 0 });
+        : ((await getJolpicaCareerTotals(id, wins, seasons.at(-1)).catch(nullIfFallback)) ?? { podiums: 0, poles: 0, totalRaces: 0 });
       const careerStats: DriverCareerStats = { wins, championships, ...totals };
 
       return {
