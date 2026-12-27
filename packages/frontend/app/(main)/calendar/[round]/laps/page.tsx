@@ -5,7 +5,8 @@ import { notFound } from 'next/navigation';
 import { getRaceDetail, getRaceLaps, getRacePitStops, getRaceSchedule, getOpenF1RaceData } from '@/lib/api';
 import { LapChartPageContent } from '@/components/f1/laps/lap-chart-page-content';
 import { RaceCockpitHeader } from '@/components/f1/race-cockpit-header';
-import { parseYear, parseRound, getMaxYear } from '@/lib/utils';
+import { parseRound } from '@/lib/utils';
+import { resolveCalendarSeason } from '@/lib/season';
 import type { Race, RaceResult } from '@/types/f1';
 import LapsLoading from './loading';
 
@@ -20,8 +21,7 @@ export async function generateMetadata({ params, searchParams }: LapsPageProps):
   const { round } = await params;
   const { season } = await searchParams;
   const parsedRound = parseRound(round);
-  const maxYear = getMaxYear();
-  const year = parseYear(season, maxYear);
+  const year = await resolveCalendarSeason(season);
 
   if (parsedRound === null) {
     return { title: 'Lap Chart Not Found' };
@@ -38,8 +38,7 @@ export default async function LapsPage({ params, searchParams }: LapsPageProps) 
   const { season, lap } = await searchParams;
 
   const parsedRound = parseRound(round);
-  const maxYear = getMaxYear();
-  const year = parseYear(season, maxYear);
+  const year = await resolveCalendarSeason(season);
 
   if (parsedRound === null) {
     notFound();

@@ -10,7 +10,15 @@ export function getMaxYear(): number {
   return now.getMonth() >= 9 ? now.getFullYear() + 1 : now.getFullYear();
 }
 
-export function parseYear(season?: string, maxYear: number = getMaxYear()): number {
+/** Query parameter as Next.js passes it: repeated parameters arrive as an array. */
+export type QueryParam = string | string[] | undefined;
+
+export function firstParam(value: QueryParam): string | undefined {
+  return Array.isArray(value) ? value[0] : value;
+}
+
+export function parseYear(seasonParam?: QueryParam, maxYear: number = getMaxYear()): number {
+  const season = firstParam(seasonParam);
   if (!season || !/^\d+$/.test(season.trim())) return new Date().getFullYear();
   const parsed = parseInt(season, 10);
   if (!Number.isFinite(parsed)) return new Date().getFullYear();
@@ -19,7 +27,8 @@ export function parseYear(season?: string, maxYear: number = getMaxYear()): numb
   return parsed;
 }
 
-export function parseRound(round?: string): number | null {
+export function parseRound(roundParam?: QueryParam): number | null {
+  const round = firstParam(roundParam);
   if (!round || !/^\d+$/.test(round.trim())) return null;
   const parsed = parseInt(round, 10);
   return Number.isFinite(parsed) && parsed > 0 && parsed <= 50 ? parsed : null;

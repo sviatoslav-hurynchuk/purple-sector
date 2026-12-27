@@ -2,7 +2,8 @@ import { Suspense } from 'react';
 import type { Metadata } from 'next';
 import { RaceDetailContent } from '@/components/f1/sections/race-detail-content';
 import { RaceDetailSkeleton } from '@/components/f1/skeletons/race-detail-skeleton';
-import { parseYear, parseRound, getMaxYear } from '@/lib/utils';
+import { parseRound } from '@/lib/utils';
+import { resolveCalendarSeason } from '@/lib/season';
 
 export const revalidate = 3600;
 
@@ -15,8 +16,7 @@ export async function generateMetadata({ params, searchParams }: RaceDetailPageP
     const { round } = await params;
     const { season } = await searchParams;
     const parsedRound = parseRound(round);
-    const maxYear = getMaxYear();
-    const year = parseYear(season, maxYear);
+    const year = await resolveCalendarSeason(season);
 
     if (parsedRound === null) {
         return {

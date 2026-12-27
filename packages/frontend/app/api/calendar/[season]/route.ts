@@ -1,7 +1,7 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { getRaceSchedule } from '@/lib/api';
 import { generateSeasonICS, type SessionCode } from '@/lib/ics-generator';
-import { parseYear, getMaxYear } from '@/lib/utils';
+import { resolveCalendarSeason } from '@/lib/season';
 import { getAppBaseUrl } from '@/lib/calendar-links';
 
 const SESSION_CODE_ALIASES: Record<string, SessionCode> = {
@@ -31,8 +31,7 @@ export async function GET(
   context: { params: Promise<{ season: string }> }
 ): Promise<Response> {
   const { season: rawSeason } = await context.params;
-  const maxYear = getMaxYear();
-  const year = parseYear(rawSeason, maxYear);
+  const year = await resolveCalendarSeason(rawSeason);
 
   const searchParams = request.nextUrl.searchParams;
   const sessionsParam = searchParams.get('sessions');

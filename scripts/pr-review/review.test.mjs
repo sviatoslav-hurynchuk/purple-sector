@@ -355,3 +355,8 @@ test('logs which provider failed and why', async () => {
 test('logged text cannot run a workflow command', () => {
   assert.doesNotMatch(logLine('a\n::error::x ##[error]y'), /\n|##\[/);
 });
+
+test('names files whose full text did not fit, since the model saw only their diff', async () => {
+  const { summary } = await review({ contents: 'x'.repeat(200_000), models: [answer({ summary: 's', findings: [] })] });
+  assert.match(summary, /diff only: `src\/points\.ts`/);
+});

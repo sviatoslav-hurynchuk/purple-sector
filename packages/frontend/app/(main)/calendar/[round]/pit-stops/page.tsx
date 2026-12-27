@@ -4,7 +4,8 @@ import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { getRaceDetail, getRacePitStops, getRaceSchedule, getOpenF1RaceData } from '@/lib/api';
 import { PitStopPageContent } from '@/components/f1/pit-stops/pit-stop-page-content';
-import { parseYear, parseRound, getMaxYear } from '@/lib/utils';
+import { parseRound } from '@/lib/utils';
+import { resolveCalendarSeason } from '@/lib/season';
 import type { Race, RaceResult } from '@/types/f1';
 import PitStopsLoading from './loading';
 
@@ -19,8 +20,7 @@ export async function generateMetadata({ params, searchParams }: PitStopsPagePro
   const { round } = await params;
   const { season } = await searchParams;
   const parsedRound = parseRound(round);
-  const maxYear = getMaxYear();
-  const year = parseYear(season, maxYear);
+  const year = await resolveCalendarSeason(season);
 
   if (parsedRound === null) {
     return { title: 'Pit Stops Not Found' };
@@ -37,8 +37,7 @@ export default async function PitStopsPage({ params, searchParams }: PitStopsPag
   const { season } = await searchParams;
 
   const parsedRound = parseRound(round);
-  const maxYear = getMaxYear();
-  const year = parseYear(season, maxYear);
+  const year = await resolveCalendarSeason(season);
 
   if (parsedRound === null) {
     notFound();

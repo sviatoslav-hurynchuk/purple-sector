@@ -12,6 +12,12 @@ export const DEFAULT_URLS = {
   WIKIPEDIA_BASE: 'https://en.wikipedia.org/wiki',
 } as const;
 
+/**
+ * Sent with every Jolpica request. Jolpica answers 403 to default user agents such as "node",
+ * which is what fetch sends in Node.js.
+ */
+export const JOLPICA_USER_AGENT = 'f1-dashboard/1.0';
+
 /** Allowed official Formula 1 hostnames for audio proxy and scraping */
 export const F1_ALLOWED_DOMAINS = ['formula1.com'] as const;
 

@@ -3,7 +3,8 @@ import {
   getSeasonReliability,
   getConstructorMultiSeasonReliability,
 } from '@/lib/api';
-import { getMaxYear, parseYear } from '@/lib/utils';
+import { getMaxYear } from '@/lib/utils';
+import { resolveResultsSeason } from '@/lib/season';
 import { ReliabilityContent } from '@/components/f1/reliability/reliability-content';
 
 export const metadata: Metadata = {
@@ -29,10 +30,8 @@ export default async function ReliabilityPage({
   );
 
   const resolvedParams = await searchParams;
-  const validYear =
-    resolvedParams.season && parseInt(resolvedParams.season, 10) < FIRST_SEASON
-      ? maxYear
-      : parseYear(resolvedParams.season, maxYear);
+  const isBeforeFirstSeason = parseInt(resolvedParams.season ?? '', 10) < FIRST_SEASON;
+  const validYear = await resolveResultsSeason(isBeforeFirstSeason ? undefined : resolvedParams.season);
 
   const [data, teamData] = await Promise.all([
     getSeasonReliability(validYear),

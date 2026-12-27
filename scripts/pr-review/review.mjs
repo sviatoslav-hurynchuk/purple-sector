@@ -260,6 +260,7 @@ function selectFiles(files) {
 }
 
 async function buildPrompt({ github, pull, shown, earlier, previousSummary, warn }) {
+  const diffOnly = [];
   const parts = [`# Pull request: ${pull.title}`, (pull.body ?? '').slice(0, 5000), '# Changes'];
   for (const file of shown) parts.push(`## ${file.path} (${file.status})\n${file.text}`);
 
@@ -273,9 +274,13 @@ async function buildPrompt({ github, pull, shown, earlier, previousSummary, warn
       content = await github.text(`/contents/${path}?ref=${pull.head.sha}`);
     } catch (error) {
       warn(`Reviewing ${file.path} from its diff alone. ${error.message}`);
+      diffOnly.push(file.path);
       continue;
     }
-    if (content.length > left) continue;
+    if (content.length > left) {
+      diffOnly.push(file.path);
+      continue;
+    }
     left -= content.length;
     parts.push(`## ${file.path}\n${content}`);
   }
@@ -285,7 +290,12 @@ async function buildPrompt({ github, pull, shown, earlier, previousSummary, warn
     for (const comment of earlier.slice(-50)) parts.push(`- ${comment.path}: ${comment.body.slice(0, 200)}`);
   }
   if (previousSummary) parts.push(`# Previous summary\n${previousSummary}`);
-  return parts.join('\n\n');
+  return { prompt: parts.join('\n\n'), diffOnly };
+}
+
+function listFiles(paths) {
+  const names = paths.slice(0, 30).map((path) => `\`${path}\``).join(', ');
+  return paths.length > 30 ? `${names} and ${paths.length - 30} more` : names;
 }
 
 const heading = (finding) => `**${finding.severity[0].toUpperCase()}${finding.severity.slice(1)}: ${safe(finding.title)}**`;
@@ -324,11 +334,7 @@ export async function run({ env, fetch, warn, log, wait, now = Date.now }) {
   };
 
   const publish = async (lines) => {
-    if (omitted.length > 0) {
-      const names = omitted.slice(0, 30).map((name) => `\`${name}\``).join(', ');
-      const rest = omitted.length > 30 ? ` and ${omitted.length - 30} more` : '';
-      lines.push(`Not shown to the model: ${names}${rest}.`);
-    }
+    if (omitted.length > 0) lines.push(`Not shown to the model: ${listFiles(omitted)}.`);
     await save([SUMMARY_MARKER, '## AI review', ...lines].join('\n\n'));
   };
 
@@ -337,9 +343,17 @@ export async function run({ env, fetch, warn, log, wait, now = Date.now }) {
     return;
   }
 
+  const { prompt, diffOnly } = await buildPrompt({
+    github,
+    pull,
+    shown,
+    earlier,
+    previousSummary: previous?.body,
+    warn,
+  });
   const messages = [
     { role: 'system', content: SYSTEM_PROMPT },
-    { role: 'user', content: await buildPrompt({ github, pull, shown, earlier, previousSummary: previous?.body, warn }) },
+    { role: 'user', content: prompt },
   ];
   const result = await askModels({ models, messages, apiKey: env.OPENROUTER_API_KEY, fetch, wait, now, log });
   if (!result) {
@@ -403,6 +417,7 @@ export async function run({ env, fetch, warn, log, wait, now = Date.now }) {
   if (detailed.length > 0) {
     lines.push('### Details not posted inline', ...detailed.map((finding) => `${place(finding)}\n\n${describe(finding)}`));
   }
+  if (diffOnly.length > 0) lines.push(`Shown to the model as a diff only: ${listFiles(diffOnly)}.`);
   await publish(lines);
 }
 

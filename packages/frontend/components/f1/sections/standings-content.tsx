@@ -6,7 +6,8 @@ import {
 import type { DriverStanding, ConstructorStanding, Race } from '@/types/f1';
 import { SeasonSelector } from '@/components/f1/season-selector';
 import { RoundSelector } from '@/components/f1/round-selector';
-import { parseYear, parseRound, getMaxYear, isRacePast } from '@/lib/utils';
+import { parseRound, isRacePast } from '@/lib/utils';
+import { resolveResultsSeason } from '@/lib/season';
 import { DriverStandingsCard } from '@/components/f1/standings/driver-standings-card';
 import { ConstructorStandingsCard } from '@/components/f1/standings/constructor-standings-card';
 import {
@@ -25,8 +26,7 @@ interface StandingsContentProps {
 export async function StandingsContent({ searchParams, allYears }: StandingsContentProps) {
     const { season, round } = await searchParams;
 
-    const maxYear = getMaxYear();
-    const year = parseYear(season, maxYear);
+    const year = await resolveResultsSeason(season);
     const rawRound = parseRound(round) ?? undefined;
 
     const races = await getRaceSchedule(year).catch(() => [] as Race[]);

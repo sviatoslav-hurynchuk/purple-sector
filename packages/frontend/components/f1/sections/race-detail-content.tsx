@@ -5,7 +5,8 @@ import { CircuitDetailsCard } from '@/components/f1/circuit-details-card';
 import { PitStopButton } from '@/components/f1/pit-stops/pit-stop-button';
 import { LapsButton } from '@/components/f1/laps/laps-button';
 import { RaceCockpitHeader } from '@/components/f1/race-cockpit-header';
-import { parseYear, parseRound, getMaxYear } from '@/lib/utils';
+import { parseRound } from '@/lib/utils';
+import { resolveCalendarSeason } from '@/lib/season';
 import type { Race } from '@/types/f1';
 
 interface RaceDetailContentProps {
@@ -20,8 +21,7 @@ export async function RaceDetailContent({ params, searchParams }: RaceDetailCont
     const mockParam = sp?.mockScheduleChange || sp?.mock;
 
     const parsedRound = parseRound(round);
-    const maxYear = getMaxYear();
-    const year = parseYear(season, maxYear);
+    const year = await resolveCalendarSeason(season);
 
     if (parsedRound === null) {
         notFound();

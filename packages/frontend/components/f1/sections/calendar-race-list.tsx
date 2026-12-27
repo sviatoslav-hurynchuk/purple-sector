@@ -1,5 +1,5 @@
 import { getRaceSchedule } from '@/lib/api';
-import { parseYear, getMaxYear } from '@/lib/utils';
+import { resolveCalendarSeason } from '@/lib/season';
 import { CalendarCockpit } from '@/components/f1/calendar/calendar-cockpit';
 
 interface CalendarRaceListProps {
@@ -9,8 +9,7 @@ interface CalendarRaceListProps {
 
 export async function CalendarRaceList({ searchParams, allYears }: CalendarRaceListProps) {
   const { season } = await searchParams;
-  const maxYear = getMaxYear();
-  const year = parseYear(season, maxYear);
+  const year = await resolveCalendarSeason(season);
   const races = await getRaceSchedule(year);
 
   return <CalendarCockpit races={races} year={year} allYears={allYears} />;

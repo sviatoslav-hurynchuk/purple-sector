@@ -1,6 +1,7 @@
 import type { Metadata } from 'next';
 import { getSeasonHeadToHead } from '@/lib/api';
-import { getMaxYear, parseYear } from '@/lib/utils';
+import { getMaxYear } from '@/lib/utils';
+import { resolveResultsSeason } from '@/lib/season';
 import { HeadToHeadContent } from '@/components/f1/head-to-head/head-to-head-content';
 
 export const metadata: Metadata = {
@@ -26,10 +27,8 @@ export default async function HeadToHeadPage({
   );
 
   const resolvedParams = await searchParams;
-  const validYear =
-    resolvedParams.season && parseInt(resolvedParams.season, 10) < FIRST_SEASON
-      ? maxYear
-      : parseYear(resolvedParams.season, maxYear);
+  const isBeforeFirstSeason = parseInt(resolvedParams.season ?? '', 10) < FIRST_SEASON;
+  const validYear = await resolveResultsSeason(isBeforeFirstSeason ? undefined : resolvedParams.season);
 
   const data = await getSeasonHeadToHead(validYear);
 
