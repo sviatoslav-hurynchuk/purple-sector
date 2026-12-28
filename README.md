@@ -275,6 +275,7 @@ pnpm --filter backend test   # Backend tests
 | `GET` | `/api/live/telemetry/compare/:d1/:d2` | Side-by-side telemetry trace comparison for two drivers | 1s live / 24h historical |
 | `GET` | `/api/live/map/positions` | High-frequency 2D coordinate positions for track map tracking | 1s |
 | `GET` | `/api/openf1/race/:season/:round` | Complete OpenF1 session dataset (tyre stints, weather, race control) | 24h |
+| `GET` | `/api/openf1/race/:season/:round/highlights` | Team radio highlights only, without the full telemetry. `503` while more data is expected, `404` before 2023 | 24h |
 | `GET` | `/api/openf1/sessions/:year` | All recorded OpenF1 sessions for a calendar year (2023+) | 6h (current) / 24h (past) |
 | `GET` | `/api/openf1/stints/:sessionKey` | Detailed tyre stint breakdown by driver | 24h |
 | `GET` | `/api/openf1/weather/:sessionKey` | Ambient and track temperature, humidity, rainfall readings | 24h |
@@ -395,7 +396,7 @@ f1:swr:races:pitstops:{season}:{round}
 f1:swr:races:laps:{season}:{round}
 f1:swr:standings:drivers:{season}:{round}
 f1:swr:standings:constructors:{season}:{round}
-f1:swr:openf1:race:{season}:{round}
+f1:swr:openf1:race:v2:{season}:{round}
 f1:swr:openf1:sessions:{year}
 f1:swr:openf1:drivers:{sessionKey}
 f1:swr:openf1:stints:{sessionKey}
@@ -423,7 +424,8 @@ f1:h2h:{season}:{driver1}:{driver2}
 f1:reliability:season:{season}:v2
 f1:reliability:history:v3:{constructorId}:{season}
 f1:openf1:sessions:{year}
-f1:openf1:race:{season}:{round}
+f1:openf1:session_data:v15:{season}:{round}
+f1:openf1:highlights:v1:{season}:{round}
 ```
 
 ---

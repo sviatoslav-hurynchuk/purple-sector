@@ -82,6 +82,7 @@ test('telemetry of a finished race is not stored without a part that failed to l
       country_name: 'Bahrain', location: 'Sakhir', circuit_short_name: 'Sakhir',
       date_start: '2024-03-02T15:00:00+00:00', date_end: '2024-03-02T17:00:00+00:00',
     }]],
+    [/openf1.*\/drivers/, [{ driver_number: 1, name_acronym: 'VER', last_name: 'Verstappen' }]],
     [/openf1.*\/laps/, [{ driver_number: 1, lap_number: 1, lap_duration: 97.2, date_start: '2024-03-02T15:03:00+00:00' }]],
   ];
   restore = stubFetch([[/openf1.*\/laps/, 403], ...openF1, ...JOLPICA]);

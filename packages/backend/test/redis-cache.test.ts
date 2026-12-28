@@ -6,6 +6,7 @@ import { SessionWatcher } from '../src/services/session-watcher';
 import { clearRaceCalendars } from '../src/utils/season';
 import type { OpenF1Session } from '../src/types/openf1-types';
 import { FakeUpstash } from './fake-upstash';
+import { stubFetch } from './helpers';
 
 const MINUTE = 60_000;
 const swrOptions = { softTtlSeconds: 600, hardTtlSeconds: 3600 };
@@ -18,6 +19,9 @@ const advance = (ms: number) => mock.timers.setTime(Date.now() + ms);
 /** Lets background revalidation, which nobody awaits, finish. */
 const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 
+// Requests left in the queues by a finished test must not reach the real APIs. Never restored, because they can
+// also outlive the last test.
+stubFetch([]);
 beforeEach(async () => {
   mock.timers.enable({ apis: ['Date'], now });
   upstream = () => [];

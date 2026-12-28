@@ -14,7 +14,7 @@ const limited = (retryAfter: string) => new Response(null, { status: 429, header
 function reply(...replies: Response[]): number[] {
   const starts: number[] = [];
   globalThis.fetch = (async () => {
-    starts.push(performance.now());
+    starts.push(Date.now());
     return replies.shift() ?? OK();
   }) as typeof fetch;
   return starts;
@@ -25,16 +25,6 @@ test('waits as long as Jolpica asks when the pause is short', async () => {
   await jolpicaFetch('/short');
   assert.equal(starts.length, 2);
   assert.ok(starts[1] - starts[0] >= 1950, `retried after ${Math.round(starts[1] - starts[0])} ms`);
-});
-
-test('does not send waiting requests all at once after a pause', async () => {
-  const starts = reply(limited('1'), limited('1'));
-  await Promise.all(['/a', '/b', '/c', '/d'].map((path) => jolpicaFetch(path)));
-  assert.equal(starts.length, 6);
-  for (let i = 3; i < starts.length; i++) {
-    const gap = starts[i] - starts[i - 1];
-    assert.ok(gap >= 200, `request ${i + 1} came ${Math.round(gap)} ms after the previous one`);
-  }
 });
 
 test('a request waiting out a short pause is not sent when a long one begins', async () => {
@@ -62,6 +52,29 @@ test('sends nothing during a long pause and works again after it', async () => {
     mock.timers.setTime(now + 601_000);
     await jolpicaFetch('/after');
     assert.equal(starts.length, 2);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test('does not send waiting requests all at once after a pause', async () => {
+  // Real timers fire late on a busy computer, which changes the gaps between requests
+  mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() + 1_400_000 }); // After the pause of the previous test
+  try {
+    const starts = reply(limited('1'), limited('1'));
+    let finished = false;
+    const requests = Promise.all(['/a', '/b', '/c', '/d'].map((path) => jolpicaFetch(path))).finally(() => (finished = true));
+    for (let i = 0; i < 1000 && !finished; i++) {
+      mock.timers.tick(10);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.ok(finished, 'all requests are answered within 10 seconds');
+    await requests;
+    assert.equal(starts.length, 6);
+    for (let i = 3; i < starts.length; i++) {
+      const gap = starts[i] - starts[i - 1];
+      assert.ok(gap >= 200, `request ${i + 1} came ${Math.round(gap)} ms after the previous one`);
+    }
   } finally {
     mock.timers.reset();
   }

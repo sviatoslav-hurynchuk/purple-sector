@@ -86,7 +86,10 @@ export function guardWrite(key: string): (write: () => Promise<void>) => Promise
       current = write();
     } else {
       lastFreshWrite.set(key, ++freshWrites);
-      current = Promise.allSettled([...pending]).then(write);
+      current = Promise.allSettled([...pending])
+        .then(write)
+        // Again at the end, also of a failed write: visitors who began in the meantime may hold older data
+        .finally(() => lastFreshWrite.set(key, ++freshWrites));
     }
     pendingWrites.set(key, pending.add(current));
     try {

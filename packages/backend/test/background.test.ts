@@ -41,10 +41,13 @@ let restore = () => {};
 /** Answers the Redis commands while a test runs with the Redis cache. */
 let redisFetch: typeof fetch | undefined;
 let clock: NodeJS.Immediate;
+let allowRealRequests = () => {};
 
 // Mocked timers driven at full speed, so that the 260 ms between Jolpica requests cost nothing.
 // The clock only moves forward, because the request queues remember it between tests.
 before(() => {
+  // Requests left in the queues by a finished test must not reach the real APIs. They would also hold up the next test.
+  allowRealRequests = stubFetch([]);
   mock.timers.enable({ apis: ['Date', 'setTimeout'], now: new Date('2026-06-01T12:00:00Z') });
   const run = () => {
     mock.timers.tick(20);
@@ -55,6 +58,7 @@ before(() => {
 after(() => {
   clearImmediate(clock);
   mock.timers.reset();
+  allowRealRequests();
 });
 beforeEach(async () => {
   mock.timers.tick(2 * HOUR);
@@ -803,3 +807,26 @@ test('a visitor write that fails holds nothing up', async () => {
   await Promise.all([failed, fresh]);
   assert.deepEqual(order, ['visitor write ends', 'fresh write']);
 });
+
+for (const outcome of ['stored', 'failed'] as const) {
+  test(`a visitor request that began during a fresh write does not store after it (${outcome})`, async () => {
+    const { opened, open } = latch();
+    const written: string[] = [];
+    const fresh = runInBackground(
+      () =>
+        guardWrite('f1:key')(async () => {
+          await opened;
+          if (outcome === 'failed') throw new Error('write failed');
+          written.push('fresh');
+        }),
+      FRESH
+    );
+    const settled = outcome === 'failed' ? assert.rejects(fresh, /write failed/) : fresh;
+    await ticks(5); // The fresh write is on its way now
+    const store = guardWrite('f1:key');
+    open();
+    await settled;
+    await store(async () => void written.push('visitor'));
+    assert.deepEqual(written, outcome === 'failed' ? [] : ['fresh']);
+  });
+}

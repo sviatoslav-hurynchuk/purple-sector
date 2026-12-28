@@ -5,6 +5,8 @@ import { Router, Request, Response } from 'express';
 import { cache } from '../services/cache';
 import {
   getRaceSessionData,
+  getRaceHighlights,
+  canRaceDataGrow,
   getOpenF1Sessions,
   getOpenF1Drivers,
   getOpenF1Stints,
@@ -14,7 +16,7 @@ import {
 } from '../services/openf1';
 import { getAudioTranscript } from '../services/transcription';
 import { CACHE_TTL, F1_HISTORICAL_BOUNDS, parseTeamRadioUrl } from '../constants';
-import { setCacheHeaders } from '../utils/http';
+import { setCacheHeaders, isStrict, sendIncomplete } from '../utils/http';
 
 const router: Router = Router();
 
@@ -27,6 +29,8 @@ const AUDIO_PROXY_TIMEOUT_MS = 10_000;
  * Returns complete race session dataset (tyre stints, race control messages,
  * weather snapshots, detailed lap splits, pit stops, and team radio clips)
  * for a completed Grand Prix (2023+).
+ * With ?strict=1 a race without results, or a recent one without laps, is answered with 503.
+ * Missing radio alone is accepted, because some races have little of it.
  */
 const handleRaceSession = async (req: Request, res: Response): Promise<void> => {
   try {
@@ -40,17 +44,30 @@ const handleRaceSession = async (req: Request, res: Response): Promise<void> => 
       return;
     }
 
-    const swrKey = `f1:swr:openf1:race:${season}:${round}`;
+    let mayGrow = false;
+    const swrKey = `f1:swr:openf1:race:v2:${season}:${round}`;
     const result = await cache.swr(
       swrKey,
-      () => getRaceSessionData(season, round),
+      async () => {
+        const data = await getRaceSessionData(season, round);
+        mayGrow = await canRaceDataGrow(season, round, data);
+        return data;
+      },
       {
         // Only completed races are stored, so there is nothing to gain from rewriting megabytes every minute
         softTtlSeconds: CACHE_TTL.SIX_HOURS,
         hardTtlSeconds: CACHE_TTL.ONE_DAY,
-        shouldCache: (data) => Boolean(data?.isComplete),
+        // While parts can still appear, only the copy of getRaceSessionData is used, which lives five minutes.
+        shouldCache: (data) => Boolean(data?.isComplete) && !mayGrow,
       }
     );
+
+    // Again, because the loader does not run for a stored or shared answer
+    mayGrow = await canRaceDataGrow(season, round, result.data);
+    if (isStrict(req) && (result.data ? !result.data.isComplete || (mayGrow && result.data.laps.length === 0) : mayGrow)) {
+      sendIncomplete(res);
+      return;
+    }
 
     if (!result.data) {
       res.status(404).json({
@@ -60,7 +77,8 @@ const handleRaceSession = async (req: Request, res: Response): Promise<void> => 
     }
 
     res.setHeader('X-Cache-Status', result.status);
-    setCacheHeaders(res, result.data.isComplete ? CACHE_TTL.ONE_DAY : CACHE_TTL.ONE_MINUTE);
+    const maxAge = mayGrow ? CACHE_TTL.FIVE_MINUTES : CACHE_TTL.ONE_DAY;
+    setCacheHeaders(res, result.data.isComplete ? maxAge : CACHE_TTL.ONE_MINUTE);
     res.json(result.data);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unknown error';
@@ -70,6 +88,32 @@ const handleRaceSession = async (req: Request, res: Response): Promise<void> => 
 
 router.get('/race/:season/:round', handleRaceSession);
 router.get('/session/:season/:round', handleRaceSession);
+
+/**
+ * GET /api/openf1/race/:season/:round/highlights
+ * Returns only the radio highlights of a race (2023+), or 503 while more data is expected.
+ */
+router.get('/race/:season/:round/highlights', async (req: Request, res: Response) => {
+  try {
+    const { season, round } = req.params;
+    const data = await getRaceHighlights(season, round);
+
+    if (!data) {
+      res.status(404).json({ error: `Race highlights are not available for season ${season}, round ${round}.` });
+      return;
+    }
+    if (!data.isComplete) {
+      sendIncomplete(res);
+      return;
+    }
+
+    setCacheHeaders(res, CACHE_TTL.ONE_DAY);
+    res.json({ season, round, highlights: data.highlights });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unknown error';
+    res.status(500).json({ error: message });
+  }
+});
 
 /**
  * GET /api/openf1/radio/transcript

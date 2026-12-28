@@ -1,5 +1,9 @@
 import type {
   RaceSessionData,
+  RaceHighlight,
+  RaceResultEntry,
+  Race,
+  RaceResult,
   TireStint,
   RaceEvent,
   WeatherSnapshot,
@@ -37,6 +41,7 @@ const TTL = {
   SESSIONS_CURRENT: CACHE_TTL.SIX_HOURS,
   SESSIONS_PAST: CACHE_TTL.ONE_DAY,
   ENRICHED_RACE: CACHE_TTL.ONE_DAY,
+  FINAL_HIGHLIGHTS: CACHE_TTL.THIRTY_DAYS,
   NEGATIVE_CACHE: CACHE_TTL.FIVE_MINUTES,
 } as const;
 
@@ -192,9 +197,13 @@ function isNegativeCacheSentinel(val: unknown): val is NegativeCacheSentinel {
 
 const inFlight = new Map<string, Promise<unknown>>();
 
+/**
+ * An empty list is kept only for a short time, because OpenF1 may simply not have the data yet.
+ * The lifetime can be a function called after loading; undefined means that the value is not stored.
+ */
 async function cachedFetch<T>(
   key: string,
-  ttlSeconds: number,
+  ttlSeconds: number | (() => number | undefined),
   fetcher: () => Promise<T>,
   negativeTtl = TTL.NEGATIVE_CACHE
 ): Promise<T> {
@@ -221,7 +230,9 @@ async function cachedFetch<T>(
   const promise = fetcher()
     .then(async (fresh) => {
       if (fresh !== null && fresh !== undefined) {
-        await store(() => cache.set(key, fresh, ttlSeconds));
+        const isEmptyList = Array.isArray(fresh) && fresh.length === 0;
+        const ttl = typeof ttlSeconds === 'function' ? ttlSeconds() : ttlSeconds;
+        if (ttl !== undefined) await store(() => cache.set(key, fresh, isEmptyList ? TTL.NEGATIVE_CACHE : ttl));
       } else {
         const sentinel: NegativeCacheSentinel = { __negativeCache: true };
         await store(() => cache.set(key, sentinel, negativeTtl));
@@ -249,9 +260,17 @@ export interface ResolvedSessionMeta {
   dateStart: string;
 }
 
+/** How far the OpenF1 date of a session may be from the race date in the schedule. */
+const MAX_SESSION_SHIFT_MS = 3 * CACHE_TTL.ONE_DAY * 1000;
+
+function raceStart(race: Race): string {
+  return `${race.date}T${race.time ?? '00:00:00Z'}`;
+}
+
 /**
  * Resolves OpenF1 session_key and meeting_key for a given (season, round).
- * OpenF1 has data for seasons >= 2023.
+ * OpenF1 has data for seasons >= 2023. It can list a race later than Jolpica, and it also lists cancelled ones,
+ * so a session is only accepted near the scheduled date. Returns null when there is none.
  */
 export async function resolveSessionKey(
   season: string | number,
@@ -265,19 +284,22 @@ export async function resolveSessionKey(
     return null;
   }
 
-  const cacheKey = `f1:openf1:session_map:v2:${year}:${rNum}:${sessionType.toLowerCase()}`;
+  const cacheKey = `f1:openf1:session_map:v3:${year}:${rNum}:${sessionType.toLowerCase()}`;
 
   return cachedFetch<ResolvedSessionMeta | null>(cacheKey, TTL.SESSIONS_PAST, async () => {
-    // 1. Fetch Jolpica schedule to find target race name, date and circuit details
-    const schedule = await getRaceSchedule(year).catch(fallbackForVisitors([]));
+    // 1. Fetch Jolpica schedule to find target race name, date and circuit details.
+    const schedule = await getRaceSchedule(year);
     const targetJolpicaRace = schedule.find((r) => parseInt(r.round, 10) === rNum);
+    if (!targetJolpicaRace) return null;
 
     // 2. Fetch all OpenF1 sessions for this year
     const sessions = await openF1Fetch<OpenF1Session>('/sessions', { year });
     if (!sessions || sessions.length === 0) return null;
 
-    // Filter sessions by strict name ('Race', 'Sprint', 'Qualifying')
+    // Filter sessions near the race by strict name ('Race', 'Sprint', 'Qualifying')
+    const raceStartMs = Date.parse(raceStart(targetJolpicaRace));
     const typeMatchingSessions = sessions
+      .filter((s) => !s.is_cancelled && Math.abs(Date.parse(s.date_start) - raceStartMs) <= MAX_SESSION_SHIFT_MS)
       .filter((s) => {
         const name = (s.session_name ?? '').toLowerCase();
         const type = (s.session_type ?? '').toLowerCase();
@@ -298,45 +320,26 @@ export async function resolveSessionKey(
 
     if (typeMatchingSessions.length === 0) return null;
 
-    let matchedSession: OpenF1Session | undefined;
-
     // Correlate with Jolpica schedule (date / circuit / country)
-    if (targetJolpicaRace) {
-      const jDate = targetJolpicaRace.date; // e.g. "2026-07-05"
-      const jCircuit = targetJolpicaRace.Circuit.circuitName.toLowerCase();
-      const jLoc = targetJolpicaRace.Circuit.Location.locality.toLowerCase();
-      const jCountry = targetJolpicaRace.Circuit.Location.country.toLowerCase();
+    const jDate = targetJolpicaRace.date; // e.g. "2026-07-05"
+    const jCircuit = targetJolpicaRace.Circuit.circuitName.toLowerCase();
+    const jLoc = targetJolpicaRace.Circuit.Location.locality.toLowerCase();
+    const jCountry = targetJolpicaRace.Circuit.Location.country.toLowerCase();
 
+    const matchedSession =
       // 1. Exact date match (highest confidence)
-      if (jDate) {
-        matchedSession = typeMatchingSessions.find((s) => s.date_start?.startsWith(jDate));
-      }
-
+      typeMatchingSessions.find((s) => s.date_start.startsWith(jDate)) ??
       // 2. Circuit or locality match
-      if (!matchedSession) {
-        matchedSession = typeMatchingSessions.find((s) => {
-          const sCircuit = (s.circuit_short_name ?? '').toLowerCase();
-          const sLoc = (s.location ?? '').toLowerCase();
-          return (sCircuit && jCircuit.includes(sCircuit)) || (sLoc && jLoc.includes(sLoc));
-        });
-      }
-
-      // 3. Country match (only when unambiguous; many seasons have multiple rounds in Italy, USA, etc.)
-      if (!matchedSession) {
-        const countryCandidates = typeMatchingSessions.filter((s) => {
-          const sCountry = (s.country_name ?? '').toLowerCase();
-          return sCountry && jCountry.includes(sCountry);
-        });
-        if (countryCandidates.length === 1) {
-          matchedSession = countryCandidates[0];
-        }
-      }
-    }
-
-    // Fallback: round index match (round 1 = index 0)
-    if (!matchedSession) {
-      matchedSession = typeMatchingSessions[rNum - 1];
-    }
+      typeMatchingSessions.find((s) => {
+        const sCircuit = (s.circuit_short_name ?? '').toLowerCase();
+        const sLoc = (s.location ?? '').toLowerCase();
+        return (sCircuit && jCircuit.includes(sCircuit)) || (sLoc && jLoc.includes(sLoc));
+      }) ??
+      // 3. Country match
+      typeMatchingSessions.find((s) => {
+        const sCountry = (s.country_name ?? '').toLowerCase();
+        return sCountry && jCountry.includes(sCountry);
+      });
 
     if (!matchedSession) return null;
 
@@ -450,70 +453,80 @@ const DRIVER_SLUGS_BY_LASTNAME: Record<string, string> = {
   lindblad: 'arvid_lindblad',
 };
 
+/** Maps driver numbers to Jolpica driverId slugs. Numbers missing from the list come from the fallback registry. */
+function mapDriverNumbers(openF1Drivers: OpenF1Driver[]): Record<string, string> {
+  const result: Record<string, string> = {};
+
+  // 1. First, populate from live OpenF1 session drivers (takes precedence)
+  for (const d of openF1Drivers) {
+    if (d.driver_number) {
+      const codeUpper = d.name_acronym ? d.name_acronym.trim().toUpperCase() : undefined;
+      const slugByCode = codeUpper ? DRIVER_SLUGS_BY_CODE[codeUpper] : undefined;
+      const lastNameLower = d.last_name ? d.last_name.trim().toLowerCase() : undefined;
+      const slugByLastName = lastNameLower
+        ? DRIVER_SLUGS_BY_LASTNAME[lastNameLower] ?? DRIVER_SLUGS_BY_LASTNAME[lastNameLower.replace(/\s+/g, '')]
+        : undefined;
+      const fallbackSlug = FALLBACK_NUMBER_TO_DRIVER_ID[d.driver_number];
+      const derivedSlug = d.last_name
+        ? `${d.first_name || ''}_${d.last_name}`.trim().toLowerCase().replace(/\s+/g, '_')
+        : undefined;
+
+      // Priority resolution:
+      // 1. Acronym (100% robust across car number changes, e.g. Norris #4 -> #1)
+      // 2. Normalized surname mapping (e.g. "de Vries" -> "de_vries", "Verstappen" -> "max_verstappen")
+      // 3. Exact match in DRIVER_SLUGS_BY_CODE by uppercase surname
+      // 4. Fallback number match if surname matches fallback slug
+      // 5. Normalized surname with underscores (e.g. "de vries" -> "de_vries")
+      // 6. Fallback number
+      // 7. Derived full name slug
+      const resolvedSlug =
+        slugByCode ||
+        slugByLastName ||
+        (lastNameLower && DRIVER_SLUGS_BY_CODE[lastNameLower.toUpperCase()]) ||
+        (fallbackSlug && lastNameLower && fallbackSlug.includes(lastNameLower.replace(/\s+/g, '_')) ? fallbackSlug : undefined) ||
+        (lastNameLower ? lastNameLower.replace(/\s+/g, '_') : undefined) ||
+        fallbackSlug ||
+        derivedSlug ||
+        `driver_${d.driver_number}`;
+
+      result[String(d.driver_number)] = resolvedSlug;
+    }
+  }
+
+  // 2. Fill remaining numbers from the fallback registry (only for numbers not reported by OpenF1)
+  for (const [numStr, slug] of Object.entries(FALLBACK_NUMBER_TO_DRIVER_ID)) {
+    if (!(numStr in result)) {
+      result[numStr] = slug;
+    }
+  }
+
+  return result;
+}
+
+/** Rebuilds the Map from the plain record, which is what the cache can store. */
+function recordToMap(record: Record<string, string>): Map<number, string> {
+  return new Map(Object.entries(record).map(([numStr, slug]) => [parseInt(numStr, 10), slug]));
+}
+
 /**
  * Builds a Map of OpenF1 driver_number -> Jolpica driverId slug.
- * Caches as a plain JSON-serializable record (Map is not serializable).
+ * When the driver list fails to load, visitors get fallback numbers, and these are stored too: live timing relies
+ * on it. Race data must not use this map, which can hold fallback numbers for a day.
  */
 export async function buildDriverMap(sessionKey: number): Promise<Map<number, string>> {
   const cacheKey = `f1:openf1:driver_map:v4:${sessionKey}`;
+  const record = await cachedFetch<Record<string, string>>(cacheKey, TTL.SESSIONS_PAST, async () =>
+    mapDriverNumbers(
+      await openF1Fetch<OpenF1Driver>('/drivers', { session_key: sessionKey }).catch(fallbackForVisitors([]))
+    )
+  );
+  return recordToMap(record);
+}
 
-  const record = await cachedFetch<Record<string, string>>(cacheKey, TTL.SESSIONS_PAST, async () => {
-    const result: Record<string, string> = {};
-
-    // 1. First, populate from live OpenF1 session drivers (takes precedence)
-    const openF1Drivers = await openF1Fetch<OpenF1Driver>('/drivers', { session_key: sessionKey }).catch(fallbackForVisitors([]));
-
-    for (const d of openF1Drivers) {
-      if (d.driver_number) {
-        const codeUpper = d.name_acronym ? d.name_acronym.trim().toUpperCase() : undefined;
-        const slugByCode = codeUpper ? DRIVER_SLUGS_BY_CODE[codeUpper] : undefined;
-        const lastNameLower = d.last_name ? d.last_name.trim().toLowerCase() : undefined;
-        const slugByLastName = lastNameLower
-          ? DRIVER_SLUGS_BY_LASTNAME[lastNameLower] ?? DRIVER_SLUGS_BY_LASTNAME[lastNameLower.replace(/\s+/g, '')]
-          : undefined;
-        const fallbackSlug = FALLBACK_NUMBER_TO_DRIVER_ID[d.driver_number];
-        const derivedSlug = d.last_name
-          ? `${d.first_name || ''}_${d.last_name}`.trim().toLowerCase().replace(/\s+/g, '_')
-          : undefined;
-
-        // Priority resolution:
-        // 1. Acronym (100% robust across car number changes, e.g. Norris #4 -> #1)
-        // 2. Normalized surname mapping (e.g. "de Vries" -> "de_vries", "Verstappen" -> "max_verstappen")
-        // 3. Exact match in DRIVER_SLUGS_BY_CODE by uppercase surname
-        // 4. Fallback number match if surname matches fallback slug
-        // 5. Normalized surname with underscores (e.g. "de vries" -> "de_vries")
-        // 6. Fallback number
-        // 7. Derived full name slug
-        const resolvedSlug =
-          slugByCode ||
-          slugByLastName ||
-          (lastNameLower && DRIVER_SLUGS_BY_CODE[lastNameLower.toUpperCase()]) ||
-          (fallbackSlug && lastNameLower && fallbackSlug.includes(lastNameLower.replace(/\s+/g, '_')) ? fallbackSlug : undefined) ||
-          (lastNameLower ? lastNameLower.replace(/\s+/g, '_') : undefined) ||
-          fallbackSlug ||
-          derivedSlug ||
-          `driver_${d.driver_number}`;
-
-        result[String(d.driver_number)] = resolvedSlug;
-      }
-    }
-
-    // 2. Fill remaining numbers from the fallback registry (only for numbers not reported by OpenF1)
-    for (const [numStr, slug] of Object.entries(FALLBACK_NUMBER_TO_DRIVER_ID)) {
-      if (!(numStr in result)) {
-        result[numStr] = slug;
-      }
-    }
-
-    return result;
-  });
-
-  // Reconstruct Map from the cached plain record
-  const map = new Map<number, string>();
-  for (const [numStr, slug] of Object.entries(record)) {
-    map.set(parseInt(numStr, 10), slug);
-  }
-  return map;
+/** Without the list every number would come from the fallback registry, which names wrong drivers in some seasons. */
+function requireDrivers(openF1Drivers: OpenF1Driver[]): OpenF1Driver[] {
+  if (openF1Drivers.length === 0) throw new Error('OpenF1 returned no drivers for the session.');
+  return openF1Drivers;
 }
 
 // ── Raw Data Getters ─────────────────────────────────────────────────────────
@@ -583,6 +596,67 @@ export async function getOpenF1TeamRadio(sessionKey: number, driverNumber?: numb
   );
 }
 
+// ── Parts shared by the full race dataset and the highlights ─────────────────
+
+/** Radio and laps can appear after the results. Later than this nothing more is expected. */
+const LATE_DATA_WINDOW_MS = CACHE_TTL.ONE_WEEK * 1000;
+
+function canStillGetData(raceStart: string): boolean {
+  // Written so that an unreadable date counts as recent
+  return !(Date.now() - Date.parse(raceStart) > LATE_DATA_WINDOW_MS);
+}
+
+/** By the schedule, because OpenF1 may not list the race yet. */
+async function isRecentRace(season: string | number, round: string | number): Promise<boolean> {
+  const year = Number(season);
+  // Spares a request for every finished season
+  if (year < new Date(Date.now() - LATE_DATA_WINDOW_MS).getUTCFullYear()) return false;
+  const race = (await getRaceSchedule(year)).find((r) => Number(r.round) === Number(round));
+  return race !== undefined && canStillGetData(raceStart(race));
+}
+
+/** Whether laps or radio are missing from an answer of getRaceSessionData and can still appear. */
+export async function canRaceDataGrow(
+  season: string | number,
+  round: string | number,
+  data: RaceSessionData | null
+): Promise<boolean> {
+  if (data && data.laps.length > 0 && data.teamRadio.length > 0) return false;
+  // Unknown counts as recent: the answer is then kept for minutes instead of a day
+  return isRecentRace(season, round).catch(() => true);
+}
+
+function getResults(race: RaceResult | Race | null): RaceResultEntry[] | undefined {
+  return race && 'Results' in race && race.Results?.length ? race.Results : undefined;
+}
+
+/** Maps the raw OpenF1 lists and picks the curated race highlights (Safety Cars, Box Calls, DNFs, Victory). */
+function mapRaceParts(raw: {
+  raceControl: OpenF1RaceControl[];
+  laps: OpenF1Lap[];
+  pits: OpenF1Pit[];
+  radio: OpenF1TeamRadio[];
+  openF1Drivers: OpenF1Driver[];
+  driverMap: Map<number, string>;
+  results: RaceResultEntry[] | undefined;
+}) {
+  const { openF1Drivers, driverMap, results } = raw;
+  const raceControlEvents: RaceEvent[] = mapRaceControlEvents(raw.raceControl, raw.laps);
+  const laps: LapSectorTiming[] = mapLapSectorTimings(raw.laps, driverMap);
+  const pitStops: PitStopDetail[] = mapPitStops(raw.pits, driverMap);
+  const teamRadio: TeamRadioClip[] = mapTeamRadio(raw.radio, driverMap);
+  const highlights: RaceHighlight[] = correlateRaceHighlights({
+    teamRadio,
+    raceControlEvents,
+    pitStops,
+    laps,
+    openF1Drivers,
+    driverMap,
+    results,
+  });
+  return { raceControlEvents, laps, pitStops, teamRadio, highlights };
+}
+
 // ── Race Session Data Orchestrator ───────────────────────────────────────────
 
 /**
@@ -603,7 +677,7 @@ export async function getRaceSessionData(
     return null;
   }
 
-  const cacheKey = `f1:openf1:session_data:v14:${s}:${r}`;
+  const cacheKey = `f1:openf1:session_data:v15:${s}:${r}`;
 
   const cached = await cache.get<RaceSessionData | NegativeCacheSentinel>(cacheKey);
   if (cached !== null && cached !== undefined) {
@@ -642,15 +716,14 @@ export async function getRaceSessionData(
     });
 
     const failedParts: unknown[] = [];
-    const orEmpty = <T>(part: Promise<T[]>): Promise<T[]> =>
+    const orElse = <T>(part: Promise<T>, fallback: T): Promise<T> =>
       part.catch((err: unknown) => {
         failedParts.push(err);
-        return [];
+        return fallback;
       });
 
-    // Fetch driver map, raw OpenF1 data, and bounded Jolpica results in parallel via throttled queue
+    // Fetch raw OpenF1 data and bounded Jolpica results in parallel via throttled queue
     const [
-      driverMap,
       openF1Drivers,
       rawStints,
       rawRaceControl,
@@ -660,45 +733,35 @@ export async function getRaceSessionData(
       rawRadio,
       jolpicaResult,
     ] = await Promise.all([
-      buildDriverMap(sessionKey),
-      orEmpty(getOpenF1Drivers(sessionKey)),
-      orEmpty(getOpenF1Stints(sessionKey)),
-      orEmpty(getOpenF1RaceControlEvents(sessionKey)),
-      orEmpty(getOpenF1Weather(sessionKey)),
-      orEmpty(getOpenF1Laps(sessionKey)),
-      orEmpty(getOpenF1Pit(sessionKey)),
-      orEmpty(getOpenF1TeamRadio(sessionKey)),
+      orElse(getOpenF1Drivers(sessionKey).then(requireDrivers), []),
+      orElse(getOpenF1Stints(sessionKey), []),
+      orElse(getOpenF1RaceControlEvents(sessionKey), []),
+      orElse(getOpenF1Weather(sessionKey), []),
+      orElse(getOpenF1Laps(sessionKey), []),
+      orElse(getOpenF1Pit(sessionKey), []),
+      orElse(getOpenF1TeamRadio(sessionKey), []),
       boundedJolpica,
     ]);
 
-    const hasResults = Boolean(
-      jolpicaResult &&
-      'Results' in jolpicaResult &&
-      Array.isArray(jolpicaResult.Results) &&
-      jolpicaResult.Results.length > 0
-    );
+    const results = getResults(jolpicaResult);
+    const hasResults = results !== undefined;
 
     // A finished race is stored for a day, so a missing part is an error. The parts that loaded stay cached for the retry.
     const isFinished = hasResults || Number(s) < new Date().getFullYear();
     if ((isFinished || isBackground()) && failedParts.length > 0) throw failedParts[0];
 
     // 3. Map all data via pure transformation mappers
+    const driverMap = recordToMap(mapDriverNumbers(openF1Drivers));
     const stints: TireStint[] = mapStints(rawStints, driverMap);
-    const raceControlEvents: RaceEvent[] = mapRaceControlEvents(rawRaceControl, rawLaps);
     const weather: WeatherSnapshot[] = mapWeather(rawWeather);
-    const laps: LapSectorTiming[] = mapLapSectorTimings(rawLaps, driverMap);
-    const pitStops: PitStopDetail[] = mapPitStops(rawPits, driverMap);
-    const teamRadio: TeamRadioClip[] = mapTeamRadio(rawRadio, driverMap);
-
-    // 4. Correlate curated high-stakes race highlights (Safety Cars, Box Calls, DNFs, Victory)
-    const highlights = correlateRaceHighlights({
-      teamRadio,
-      raceControlEvents,
-      pitStops,
-      laps,
+    const { raceControlEvents, laps, pitStops, teamRadio, highlights } = mapRaceParts({
+      raceControl: rawRaceControl,
+      laps: rawLaps,
+      pits: rawPits,
+      radio: rawRadio,
       openF1Drivers,
       driverMap,
-      results: hasResults && jolpicaResult && 'Results' in jolpicaResult ? jolpicaResult.Results : undefined,
+      results,
     });
 
     const sessionData: RaceSessionData = {
@@ -716,9 +779,10 @@ export async function getRaceSessionData(
       isComplete: hasResults,
     };
 
-    // 5. Only cache long-term when results are successfully populated
+    // 4. Only cache when results are successfully populated, and long-term when no more data is expected
     if (hasResults) {
-      await store(() => cache.set(cacheKey, sessionData, TTL.ENRICHED_RACE));
+      const mayGrow = (laps.length === 0 || teamRadio.length === 0) && canStillGetData(sessionMeta.dateStart);
+      await store(() => cache.set(cacheKey, sessionData, mayGrow ? TTL.NEGATIVE_CACHE : TTL.ENRICHED_RACE));
     }
 
     return sessionData;
@@ -728,4 +792,60 @@ export async function getRaceSessionData(
 
   inFlight.set(flight, promise);
   return promise;
+}
+
+// ── Race Highlights ──────────────────────────────────────────────────────────
+
+export interface RaceHighlights {
+  highlights: RaceHighlight[];
+  /** False while the results are missing, or while missing radio or laps can still appear. */
+  isComplete: boolean;
+}
+
+/**
+ * Returns only the radio highlights of a race (2023+). The raw lists behind them are megabytes, so they are
+ * requested directly and only the result is stored. Any part that fails to load makes the call fail.
+ * Returns null when OpenF1 does not cover the race.
+ */
+export async function getRaceHighlights(
+  season: string | number,
+  round: string | number
+): Promise<RaceHighlights | null> {
+  const year = parseInt(String(season), 10);
+  const rNum = parseInt(String(round), 10);
+  if (isNaN(year) || year < 2023 || isNaN(rNum)) return null;
+
+  const cacheKey = `f1:openf1:highlights:v1:${year}:${rNum}`;
+  // Known only after loading. Without a lifetime nothing is stored.
+  let ttlSeconds: number | undefined;
+
+  return cachedFetch<RaceHighlights | null>(cacheKey, () => ttlSeconds, async () => {
+    const session = await resolveSessionKey(year, rNum, 'Race');
+    if (!session) {
+      // OpenF1 can list a race later than its results appear, which must not look like a race without data
+      return (await isRecentRace(year, rNum)) ? { highlights: [], isComplete: false } : null;
+    }
+
+    // First, because without results the answer is not final whatever the telemetry holds
+    const results = getResults(await getRaceResult(year, rNum));
+    if (!results) return { highlights: [], isComplete: false };
+
+    const params = { session_key: session.sessionKey };
+    const [openF1Drivers, raceControl, laps, pits, radio] = await Promise.all([
+      openF1Fetch<OpenF1Driver>('/drivers', params).then(requireDrivers),
+      openF1Fetch<OpenF1RaceControl>('/race_control', params),
+      openF1Fetch<OpenF1Lap>('/laps', params),
+      openF1Fetch<OpenF1Pit>('/pit', params),
+      openF1Fetch<OpenF1TeamRadio>('/team_radio', params),
+    ]);
+    const driverMap = recordToMap(mapDriverNumbers(openF1Drivers));
+    const { highlights } = mapRaceParts({ raceControl, laps, pits, radio, openF1Drivers, driverMap, results });
+
+    // Without laps every message would say lap 1, and clips from before the race would not be filtered out
+    const isRecent = canStillGetData(session.dateStart);
+    const isComplete = !isRecent || (highlights.length > 0 && laps.length > 0);
+    if (!isComplete) ttlSeconds = TTL.NEGATIVE_CACHE;
+    else ttlSeconds = highlights.length > 0 && !isRecent ? TTL.FINAL_HIGHLIGHTS : TTL.ENRICHED_RACE;
+    return { highlights, isComplete };
+  });
 }

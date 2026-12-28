@@ -95,7 +95,7 @@ test('the background refresher never loads full race telemetry, even on a race w
 test('completed race telemetry is not rewritten to the cache minutes after it was stored', async () => {
   const start = Date.now();
   mock.timers.enable({ apis: ['Date'], now: start });
-  await cache.set('f1:openf1:session_data:v14:2024:1', { isComplete: true, laps: [] }, 24 * 3600);
+  await cache.set('f1:openf1:session_data:v15:2024:1', { isComplete: true, laps: [] }, 24 * 3600);
   const server = express().use(openF1Router).listen(0);
   cleanups.push(() => server.close());
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/race/2024/1`;
