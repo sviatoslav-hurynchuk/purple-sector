@@ -141,6 +141,51 @@ for (const [name, load] of [['head-to-head', getSeasonHeadToHead], ['reliability
   });
 }
 
+test('head-to-head and reliability loaded together request the season results once', async () => {
+  // Six pages of 100 results. The third race is split between two pages, as Jolpica does it.
+  const ROUND_OF_PAGE = ['1', '2', '3', '3', '4', '5'];
+  const entry = (page: number, car: number) => ({
+    positionText: String(car),
+    laps: '50',
+    status: 'Finished',
+    points: '0',
+    grid: '1',
+    Driver: { driverId: `d${page}-${car}`, givenName: 'A', familyName: 'B' },
+    Constructor: { constructorId: 'mclaren', name: 'McLaren' },
+  });
+  const pages = ROUND_OF_PAGE.map((round, page): Routes[number] => [
+    new RegExp(`2027/results.*offset=${page * 100}$`),
+    {
+      MRData: {
+        total: '600',
+        RaceTable: { Races: [{ season: '2027', round, Results: [entry(page, 1), entry(page, 2)] }] },
+      },
+    },
+  ]);
+  const schedule = races(...['1', '2', '3', '4', '5'].map((round) => ({
+    season: '2027',
+    round,
+    raceName: `Race ${round}`,
+    date: `2027-02-0${round}`,
+    Circuit: { circuitId: 'c', circuitName: 'C', Location: { locality: 'L', country: 'L' } },
+  })));
+  answer([...pages, [/2027\/qualifying/, races()], [/2027\.json/, schedule]]);
+
+  const [headToHead, reliability] = await runInBackground(
+    () => Promise.all([getSeasonHeadToHead('2027'), getSeasonReliability('2027')]),
+    FRESH
+  );
+  assert.equal(sent.filter((url) => url.includes('/2027/results')).length, 6);
+  assert.equal(headToHead.completedRaces, 5);
+  assert.equal(reliability.completedRaces, 5);
+  assert.equal(reliability.kpis.totalStarts, 12);
+
+  // Only running requests are shared: the next refresh asks again
+  sent = [];
+  await runInBackground<unknown>(() => getSeasonReliability('2027'), FRESH);
+  assert.equal(sent.filter((url) => url.includes('/2027/results')).length, 6);
+});
+
 test('the budget knows how many requests background work has sent', async () => {
   answer([[/2027\/1\.json/, WEEKEND], [/2027\/1/, races()]]);
   const before = backgroundRequestCount();

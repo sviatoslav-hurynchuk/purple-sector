@@ -126,6 +126,7 @@ export function guardWrite(key: string): (write: () => Promise<void>) => Promise
 // ── Budget ───────────────────────────────────────────────────────────────────
 
 let spentAt: number[] = [];
+let isBudgetTakenOver = false;
 let requestCount = 0;
 let pausedUntil = 0;
 
@@ -151,6 +152,19 @@ export function spendBackgroundRequest(reserve = 0): void {
   requestCount++;
 }
 
+/** When the requests of this hour were sent, to be stored for the time after a restart. */
+export function spentBackgroundRequests(): number[] {
+  return spentAt.filter((time) => time > Date.now() - WINDOW_MS);
+}
+
+/** Counts the requests that the process before this one has sent. Only the first call does something. */
+export function takeOverBackgroundRequests(stored: number[] = []): void {
+  if (isBudgetTakenOver) return;
+  isBudgetTakenOver = true;
+  const now = Date.now();
+  spentAt = [...stored.map((time) => Math.min(time, now)), ...spentAt];
+}
+
 /** Requests that background work may still send, for work that has to leave some to more urgent work. */
 export function backgroundRequestsLeft(): number {
   return backgroundRefusal() ? 0 : BACKGROUND_REQUESTS_PER_HOUR - spentAt.length;
@@ -167,8 +181,9 @@ export function pauseBackground(seconds = 0): void {
   pausedUntil = Math.max(pausedUntil, Date.now() + Math.max(asked, CACHE_TTL.FIVE_MINUTES * 1000));
 }
 
-/** For tests. */
-export function resetBackgroundBudget(): void {
+/** For tests. A restart also lets the next run take over what is stored. */
+export function resetBackgroundBudget({ isRestart = false } = {}): void {
   spentAt = [];
   pausedUntil = 0;
+  isBudgetTakenOver = !isRestart;
 }

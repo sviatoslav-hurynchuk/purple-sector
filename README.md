@@ -257,7 +257,7 @@ pnpm --filter backend test   # Backend tests
 | `GET` | `/api/constructors/:constructorId` | Team profile, historical lineup, career stats, championships | 5m |
 | `GET` | `/api/constructors/:constructorId/current` | `{ "isCurrent": true }` if the team belongs to the current season | 60s (race weekend) / 5m (midweek) |
 
-Add `?strict=1` to a driver profile, a team profile, the standings or `/api/openf1/race/:season/:round` to get `503` with `no-store` instead of incomplete data. Without it the incomplete data is sent with status `200` and kept for one minute.
+Add `?strict=1` to a driver profile, a team profile, the standings or `/api/openf1/race/:season/:round` to get `503` with `no-store` instead of incomplete data. Without it the data is sent with status `200` and kept for one minute, or for 5 minutes when nothing failed but a recent race still lacks laps or radio.
 
 ### Teammate Head-to-Head
 
@@ -383,7 +383,7 @@ The backend implements an asynchronous **Stale-While-Revalidate (SWR)** caching 
   - `X-Cache-Status: HIT`: Returned directly from fresh cache (<3ms).
   - `X-Cache-Status: STALE`: Stale data returned immediately (<3ms); background revalidation triggered.
   - `X-Cache-Status: MISS`: Data was absent or hard expired; synchronously fetched under singleflight protection.
-- **No Constant Refreshing**: The backend has no refresh timer of its own. Stale data is renewed when somebody asks for it, and new results are picked up by the [refresh](#refresh-after-new-results). Live session state stays in process memory, to stay within the Upstash free tier.
+- **No Constant Refreshing**: The backend has no refresh timer of its own. Stale data is renewed when somebody asks for it, and new results are picked up by the [refresh](#refresh-after-new-results). Until that is set up (secret, site address and cron job), the first request after a quiet period can get an old copy: standings and schedule about a day old, the next race about half a day. Live session state stays in process memory, to stay within the Upstash free tier.
 - **Negative Caching**: Non-existent lookups are cached for 5 minutes (`NEGATIVE_CACHE`), preventing brute-force parameter spamming from exhausting upstream rate limits.
 - **Adaptive Scraper TTLs**:
   - Race weekend active drivers: 30 minutes.
@@ -401,7 +401,7 @@ A cron service calls `POST /api/admin/refresh` every 10 minutes. One run ([`serv
 2. **Renews in stages.** First the core data (next race, results, standings, head-to-head, reliability), then the laps, pit stops and radio of the race, then the profiles. Each stage loads the new data into the cache, tells the site which pages are outdated and opens them. Old data stays available until the new data is complete. The core stage also runs once a day without a change.
 3. **Opens the main pages after a deploy of the site**, because a deploy drops all stored pages.
 
-Its state is kept in Redis, so a restart loses nothing, and a failed stage is tried again by a later run. Background work sends at most 200 Jolpica requests an hour and stops after a `429`. The checks of a day without news cost about 300 Redis commands.
+Its state is kept in Redis, so a restart loses nothing, and a failed stage is tried again by a later run. Background work sends at most 200 Jolpica requests an hour, also across a restart, and stops after a `429`. It sends one at a time and at most 15 a minute, counted together with those of visitors, who always go first. When visitors fill the minute, its next request waits for 20 seconds at most, so that a run always ends. The maintainer of Jolpica [recommends](https://github.com/jolpica/jolpica-f1/discussions/453) about 20 a minute. We assume from our own runs that this is already enforced. A day without news costs about 375 Redis commands, the daily core stage included.
 
 **Setup.** The refresh stays off until all of this is done:
 

@@ -19,27 +19,13 @@ import { allParts, freshSince, guardWrite } from './background';
 import { cache } from './cache';
 import {
   getRaceSchedule,
-  jolpicaFetch,
+  getSeasonResults,
   cachedFetch,
   TTL,
   isRaceWeekend,
   getCurrentSeason,
   RaceResultEntry,
 } from './jolpica';
-
-// ── Jolpica Paginated Response Types ─────────────────────────────────────────
-
-interface JolpicaResultsResponse {
-  MRData: {
-    total: string;
-    limit: string;
-    offset: string;
-    RaceTable: {
-      season: string;
-      Races: Array<Race & { Results?: RaceResultEntry[] }>;
-    };
-  };
-}
 
 // ── Status Classification Helpers ────────────────────────────────────────────
 
@@ -216,29 +202,8 @@ export async function getSeasonReliability(
         scheduleMap.set(parseInt(race.round, 10), race);
       }
 
-      // 2. Fetch all season race results via paginated Jolpica requests
-      const firstResultsPage = await jolpicaFetch<JolpicaResultsResponse>(
-        `/${s}/results?limit=100&offset=0`
-      );
-      const totalResults = parseInt(firstResultsPage.MRData.total, 10) || 0;
-      const allResultRaces = [...(firstResultsPage.MRData.RaceTable.Races || [])];
-
-      if (totalResults > 100) {
-        const remainingPages = Math.ceil((totalResults - 100) / 100);
-        const pagePromises: Promise<JolpicaResultsResponse>[] = [];
-        for (let i = 1; i <= remainingPages; i++) {
-          const offset = i * 100;
-          pagePromises.push(
-            jolpicaFetch<JolpicaResultsResponse>(`/${s}/results?limit=100&offset=${offset}`)
-          );
-        }
-        const pages = await allParts(pagePromises);
-        for (const p of pages) {
-          if (p.MRData.RaceTable.Races) {
-            allResultRaces.push(...p.MRData.RaceTable.Races);
-          }
-        }
-      }
+      // 2. Fetch all season race results
+      const allResultRaces = await getSeasonResults(s);
 
       // 3. Group results by round and extract completed round numbers
       const resultsByRound = new Map<number, RaceResultEntry[]>();

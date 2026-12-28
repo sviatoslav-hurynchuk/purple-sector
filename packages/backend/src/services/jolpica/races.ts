@@ -4,7 +4,7 @@ import type {
   Constructor,
   QualifyingResultEntry,
 } from '../../types/f1';
-import { allParts } from '../background';
+import { allParts, inFlightKey } from '../background';
 import { registerRaceCalendar } from '../../utils/season';
 import {
   TTL,
@@ -136,6 +136,32 @@ export async function getRaceResult(
       return merged;
     }
   );
+}
+
+// ── Results of a Season ──────────────────────────────────────────────────────
+
+const inFlightSeasonResults = new Map<string, Promise<RaceResult[]>>();
+
+/**
+ * All race results of a season. A race can be split between two entries of the list. Callers must not change it:
+ * head-to-head and reliability share the running requests when they are loaded together. Nothing is stored.
+ */
+export function getSeasonResults(season: string): Promise<RaceResult[]> {
+  const flight = inFlightKey(season);
+  const existing = inFlightSeasonResults.get(flight);
+  if (existing) return existing;
+  const promise = fetchSeasonResults(season).finally(() => inFlightSeasonResults.delete(flight));
+  inFlightSeasonResults.set(flight, promise);
+  return promise;
+}
+
+async function fetchSeasonResults(season: string): Promise<RaceResult[]> {
+  const fetchPage = (page: number) =>
+    jolpicaFetch<JolpicaRaceResultsResponse>(`/${season}/results?limit=100&offset=${page * 100}`);
+  const first = await fetchPage(0);
+  const pageCount = Math.ceil((parseInt(first.MRData.total, 10) || 0) / 100);
+  const others = await allParts(Array.from({ length: Math.max(pageCount - 1, 0) }, (_, i) => fetchPage(i + 1)));
+  return [first, ...others].flatMap((page) => page.MRData.RaceTable.Races ?? []);
 }
 
 // ── Next Race ────────────────────────────────────────────────────────────────

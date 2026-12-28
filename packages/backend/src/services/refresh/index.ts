@@ -1,5 +1,5 @@
 import { getCurrentSeason } from '../../utils/season';
-import { BackgroundPausedError, runInBackground } from '../background';
+import { BackgroundPausedError, runInBackground, takeOverBackgroundRequests } from '../background';
 import { cache, isRedisMissing } from '../cache';
 import { detect } from './detection';
 import { logFailure } from './failure';
@@ -18,6 +18,7 @@ import { loadState, saveState, type RefreshState } from './state';
 import { warmStep } from './warming';
 
 let isRunning = false;
+let isDroppedCallLogged = false;
 let isMissingSettingLogged = false;
 
 /**
@@ -25,7 +26,11 @@ let isMissingSettingLogged = false;
  * Never rejects. A second call while one is running returns at once, because fresh loads must not overlap.
  */
 export async function runRefresh(now: number = Date.now()): Promise<void> {
-  if (isRunning) return;
+  if (isRunning) {
+    if (!isDroppedCallLogged) console.warn('[Refresh] A call was dropped, because a run is still going.');
+    isDroppedCallLogged = true;
+    return;
+  }
   if (!isSiteConfigured()) {
     if (!isMissingSettingLogged) console.warn('[Refresh] Off: REFRESH_SECRET or FRONTEND_URL is not set.');
     isMissingSettingLogged = true;
@@ -33,6 +38,7 @@ export async function runRefresh(now: number = Date.now()): Promise<void> {
   }
 
   isRunning = true;
+  isDroppedCallLogged = false;
   try {
     await runInBackground(() => refresh(now));
   } catch (err) {
@@ -68,6 +74,7 @@ async function refresh(now: number): Promise<void> {
     console.warn('[Refresh] Skipped, because Redis is not connected.');
     return;
   }
+  takeOverBackgroundRequests(stored.spentAt);
   let state = stored;
   const save = async (next: RefreshState) => {
     state = next;

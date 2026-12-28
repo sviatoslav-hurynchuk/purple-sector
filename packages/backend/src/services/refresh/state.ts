@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { CACHE_TTL } from '../../constants/cache';
+import { spentBackgroundRequests } from '../background';
 import { cache } from '../cache';
 
 export interface DetailsState {
@@ -38,6 +39,8 @@ export interface RefreshState {
   dailyAt?: number;
   /** Pages opened after the last deploy of the site. `next` is the place in the list of `warmingPaths`. */
   warming?: { version: string; next: number; isComplete?: boolean };
+  /** Times of the Jolpica requests of the last hour, set with every save. A restart must not give a new budget. */
+  spentAt?: number[];
 }
 
 const STATE_KEY = 'f1:refresh:state:v1';
@@ -46,8 +49,9 @@ export async function loadState(): Promise<RefreshState> {
   return (await cache.get<RefreshState>(STATE_KEY)) ?? { sessions: {}, details: {} };
 }
 
-export async function saveState(state: RefreshState): Promise<void> {
-  await cache.set(STATE_KEY, state, CACHE_TTL.THIRTY_DAYS);
+export async function saveState({ spentAt: _, ...state }: RefreshState): Promise<void> {
+  const spentAt = spentBackgroundRequests();
+  await cache.set(STATE_KEY, { ...state, ...(spentAt.length > 0 && { spentAt }) }, CACHE_TTL.THIRTY_DAYS);
 }
 
 /** Object keys are sorted, because the same data must not look changed when only their order is. */

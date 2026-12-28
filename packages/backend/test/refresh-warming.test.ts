@@ -33,7 +33,10 @@ before(() => {
     mock.method(console, method, (...args: unknown[]) => void output.push(args.map(String).join(' ')));
   }
   const run = () => {
-    mock.timers.tick(20);
+    // No divisor of the 4 seconds between requests. Otherwise a lifetime of 5 minutes ends after exactly 75 requests,
+    // in the moment between the last one for a page and the page itself. That gap exists in production too. There it
+    // costs an occasional request as a visitor, and the page still gets correct data.
+    mock.timers.tick(17);
     clock = setImmediate(run);
   };
   run();
@@ -358,6 +361,82 @@ test('on a race weekend the short-lived standings outlast the loading of a slow 
   assert.equal(openedNow()[0], '/drivers/norris');
   assert.deepEqual(uncovered, []);
 });
+
+/** Round 2 ended three hours ago and its results are new, so the race weekend goes on and standings live a minute. */
+async function newResultsOfAWeekend(): Promise<void> {
+  world.schedule(-14 * 24, -3, 10 * 24);
+  world.finish('1');
+  world.finish('2', 'hamilton');
+  world.setStandings('2', 43, 43);
+  world.addFinishedSeason(String(Number(world.season) - 1));
+}
+
+test('on a race weekend the site finds the standings when the pages of renewed profiles are opened', async () => {
+  await newResultsOfAWeekend();
+  const uncovered = buildOpenedPages();
+  // Only about lists that expire. What happens at the end of the budget is in the tests below.
+  world.onMark = () => resetBackgroundBudget();
+  let visitorRequests = 0;
+  const openedProfiles = new Set<string>();
+  for (let run = 0; run < 8 && !(await loadState()).profiles?.isComplete; run++) {
+    const before = backgroundRequestCount();
+    await nextRun();
+    await quiet();
+    visitorRequests += world.requests.length - (backgroundRequestCount() - before);
+    for (const path of openedNow()) if (/^\/(drivers|constructors)\/./.test(path)) openedProfiles.add(path);
+  }
+  assert.ok((await loadState()).profiles?.isComplete, output.slice(-5).join('\n'));
+  const { drivers, teams } = await currentProfiles();
+  assert.equal(openedProfiles.size, drivers.length + teams.length);
+  assert.equal(visitorRequests, 0, uncovered.join('\n'));
+});
+
+test('at the end of the budget the opened profiles cause few visitor requests', async () => {
+  await newResultsOfAWeekend();
+  buildOpenedPages();
+  const perRun: number[] = [];
+  for (let run = 0; run < 8 && !(await loadState()).profiles?.isComplete; run++) {
+    const before = backgroundRequestCount();
+    await nextRun();
+    await quiet();
+    perRun.push(world.requests.length - (backgroundRequestCount() - before));
+  }
+  assert.ok((await loadState()).profiles?.isComplete);
+  // Once per run the last batch can meet the end: two lists of standings and two checks of the title
+  assert.ok(perRun.every((count) => count <= 4), perRun.join());
+});
+
+for (const [name, breakLists] of [
+  ['fails', () => void (world.failing = [{ match: /2027\/(driver|constructor)Standings/, status: 400 }])],
+  ['is refused because the budget has ended', () => spendAllBut(0)],
+  ['never reaches the cache', () => {
+    const { set } = cache;
+    cache.set = async (key, ...rest) => (/standings/.test(key) ? undefined : set.call(cache, key, ...rest));
+  }],
+] as [string, () => unknown][]) {
+  test(`the pages of profiles are opened and remembered when a list of standings ${name}`, async (t) => {
+    await newResultsOfAWeekend();
+    const { set } = cache;
+    t.after(() => void (cache.set = set));
+    let marks = 0;
+    let markedAt = 0;
+    world.onMark = async ({ scope }) => {
+      if (scope !== 'profiles' || marks++ > 0) return;
+      markedAt = world.log.length;
+      // Gone when the pages are about to be opened
+      await cache.flush('f1:standings:*');
+      await breakLists();
+    };
+    await nextRun();
+    assert.ok(marks > 0);
+    const afterMark = world.log.slice(markedAt);
+    const asked = afterMark.slice(0, afterMark.findIndex((line) => line.startsWith('open ')));
+    assert.ok(asked.length <= 6, `both lists are asked for three times at most: ${asked.join(', ')}`);
+    const { profiles } = await loadState();
+    assert.ok(profiles && profiles.done.length >= 3, output.slice(-5).join('\n'));
+    assert.ok(openedNow().filter((path) => path.startsWith('/drivers/')).length >= 3);
+  });
+}
 
 test('a race without results is opened without asking for its highlights', async () => {
   await betweenRaces();

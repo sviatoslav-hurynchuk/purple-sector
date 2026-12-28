@@ -116,4 +116,4 @@ When hundreds of concurrent requests hit stale data, only **one** background wor
 - Lock is released upon completion (`DEL f1:lock:revalidate:<key>`).
 
 ### D. Refresh After New Results (`services/refresh`)
-The backend has no warming timer. A cron service calls `POST /api/admin/refresh` every 10 minutes, and data is renewed only when results have changed, plus once a day. See "Refresh After New Results" in the README.
+The backend has no warming timer. In addition to the renewal on demand (A to C), a run of the refresh renews data when results have changed, and the core data once a day. Once it is set up, a cron service calls `POST /api/admin/refresh` every 10 minutes. See "Refresh After New Results" in the README.

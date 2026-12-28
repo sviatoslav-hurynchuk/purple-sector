@@ -8,7 +8,7 @@ import {
   spendBackgroundRequest,
 } from '../src/services/background';
 import { cache, connectRedis } from '../src/services/cache';
-import { currentProfiles } from '../src/services/jolpica';
+import { currentProfiles, jolpicaFetch } from '../src/services/jolpica';
 import { runRefresh } from '../src/services/refresh';
 import { corePaths, markOutdated, MARK_DELAY_MS, openPages, siteVersion } from '../src/services/refresh/site';
 import { loadState, saveState, type RefreshState } from '../src/services/refresh/state';
@@ -372,8 +372,9 @@ test('the site refuses the mark: nothing is remembered and the next run tries ag
   await nextRun();
   assert.ok(world.log.includes('mark'));
   assert.deepEqual(world.opened, []);
-  // That the laps were asked for is noted apart
-  assert.deepEqual({ ...(await stateNow()), details: {} }, { ...before, details: {} });
+  // That the laps were asked for is noted apart, and so are the requests of this hour
+  const apart = { details: {}, spentAt: [] };
+  assert.deepEqual({ ...(await stateNow()), ...apart }, { ...before, ...apart });
   world.markStatus = 200;
   await nextRun();
   assert.deepEqual(coreRounds(), [['2']]);
@@ -540,6 +541,100 @@ test('a second call during a run returns at once', async () => {
   assert.equal(isFirstDone, false);
   await first;
   assert.equal(marksOf('core').length, 1);
+});
+
+test('calls that are dropped because a run is still going are logged once', async () => {
+  await afterRace();
+  publishRound2();
+  mock.timers.tick(10 * MINUTE);
+  output = [];
+  const first = runRefresh();
+  await runRefresh();
+  await runRefresh();
+  await first;
+  assert.equal(output.filter((line) => /still going/.test(line)).length, 1);
+});
+
+test('a core stage finishes while visitors fill the minute', async () => {
+  await afterRace();
+  publishRound2();
+  let isDone = false;
+  const visitors = (async () => {
+    while (!isDone) {
+      void jolpicaFetch('/current/next').catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+    }
+  })();
+  mock.timers.tick(10 * MINUTE);
+  world.clearLog();
+  const begun = Date.now();
+  world.onMark = () => void (isDone = true);
+  const giveUp = new Promise<void>((resolve) => setTimeout(() => ((isDone = true), resolve()), 30 * MINUTE));
+  const run = runRefresh();
+  await Promise.race([run, giveUp]);
+  assert.deepEqual(coreRounds(), [['2']]);
+  assert.ok(world.marks[0].at - begun < 15 * MINUTE, `${Math.round((world.marks[0].at - begun) / 1000)} s`);
+  await run;
+  await visitors;
+});
+
+/** The season results come from another address than the race and can be older. */
+function hideRound2FromTheSeason(): { show: () => void } {
+  const stubbed = globalThis.fetch;
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const answer = await stubbed(input, init);
+    if (!new RegExp(`f1/${world.season}/results\\.json`).test(String(input))) return answer;
+    const body = (await answer.json()) as any;
+    body.MRData.RaceTable.Races = body.MRData.RaceTable.Races.filter((race: any) => race.round !== '2');
+    return Response.json(body);
+  }) as typeof fetch;
+  return { show: () => void (globalThis.fetch = stubbed) };
+}
+
+test('season results without the new race are not taken as done, and the next run tries again', async () => {
+  await afterRace();
+  publishRound2();
+  const old = hideRound2FromTheSeason();
+  await nextRun();
+  assert.deepEqual(marksOf('core'), []);
+  old.show();
+  let completed: number[] = [];
+  world.onMark = async ({ scope }) => {
+    if (scope !== 'core') return;
+    const read = async (path: string) => (await world.visit(`${path}/${world.season}`)).body.completedRaces;
+    completed = [await read('/api/head-to-head'), await read('/api/reliability')];
+  };
+  await nextRun();
+  assert.deepEqual(coreRounds(), [['2']]);
+  assert.deepEqual(completed, [2, 2]);
+});
+
+test('season results that never get the race hold up the core stage three times at most', async () => {
+  await afterRace();
+  publishRound2();
+  hideRound2FromTheSeason();
+  const marks: number[] = [];
+  for (let run = 0; run < 5; run++) {
+    await nextRun(HOUR);
+    marks.push(marksOf('core').length);
+  }
+  assert.deepEqual(marks, [0, 0, 0, 1, 0]);
+  // Nor does it start over with the next correction
+  world.setStandings('2', 44, 43);
+  await nextRun();
+  assert.equal(marksOf('core').length, 1);
+});
+
+test('a race without classified finishers and one that was cancelled do not hold up the core stage', async () => {
+  world.schedule(-14 * 24, -7 * 24, -3, 7 * 24);
+  world.finish('1');
+  world.setStandings('1', 25, 18);
+  await settle();
+  world.finish('3', 'hamilton');
+  for (const entry of world.results[`${world.season}:3`]) Object.assign(entry, { positionText: 'R', status: 'Engine', laps: '0' });
+  world.setStandings('3', 43, 43);
+  await nextRun();
+  assert.equal(marksOf('core').length, 1, output.slice(-3).join('\n'));
 });
 
 /** Runs a refresh and asks for the addresses when the last page of the core stage is opened. Returns what Jolpica was asked. */
@@ -847,6 +942,39 @@ test('corrected results reach the laps, which hold the finishing positions', asy
   assert.equal(winner, 'hamilton');
 });
 
+test('a winner who is disqualified later loses the victory on the race page too', async () => {
+  await afterRace();
+  const { season } = world;
+  const raceStart = Date.parse(`${world.races[1].date}T${world.races[1].time}`);
+  world.finish('2', 'norris');
+  world.setStandings('2', 50, 36);
+  world.laps = [jolpicaLap(1)];
+  world.pitStops = [{ driverId: 'norris', stop: '1', lap: '1', time: '15:20:00', duration: '22.1' }];
+  world.openF1Laps = [1, 2, 3].map((lap) => openF1Lap(lap, raceStart));
+  world.radio = [{ driver_number: 4, date: new Date(raceStart + 6 * 90_000).toISOString(), recording_url: 'https://x.test/a.mp3' }];
+  world.raceControl = [{ date: new Date(raceStart + 4 * 90_000).toISOString(), category: 'Flag', flag: 'CHEQUERED', message: 'CHEQUERED FLAG', lap_number: 3 }];
+  let categories: string[] = [];
+  world.onMark = async ({ scope }) => {
+    if (scope !== 'details') return;
+    const lists = [
+      (await world.visit(`/api/openf1/race/${season}/2`)).body.highlights,
+      (await world.visit(`/api/openf1/race/${season}/2/highlights`)).body.highlights,
+    ];
+    categories = lists.flat().map(({ category }: any) => category);
+  };
+  for (let run = 0; run < 2; run++) await nextRun();
+  assert.deepEqual(categories, ['victory', 'victory']);
+
+  world.finish('2', 'hamilton');
+  world.results[`${season}:2`][1].positionText = 'D';
+  world.results[`${season}:2`][1].status = 'Disqualified';
+  world.setStandings('2', 25, 43);
+  categories = [];
+  for (let run = 0; run < 3; run++) await nextRun();
+  assert.equal(categories.length, 2, 'the details were renewed');
+  assert.ok(!categories.includes('victory'), categories.join());
+});
+
 test('laps loaded while the core stage failed are renewed when the results are corrected before it succeeds', async () => {
   await afterRace();
   publishRound2();
@@ -1017,6 +1145,34 @@ test('when the budget ends the next run continues with the next profile, also af
   assert.ok(second.every((id) => !first.includes(id)));
 });
 
+test('a restart does not give a new hourly budget', async () => {
+  await afterRace();
+  publishRound2();
+  await nextRun();
+  const left = backgroundRequestsLeft();
+  assert.ok(left <= 80, `${left} left`);
+  const state = await stateNow();
+  await cache.flush('f1:*');
+  await saveState(state);
+  resetBackgroundBudget({ isRestart: true });
+  await nextRun();
+  assert.ok(backgroundRequestsLeft() <= left, `${backgroundRequestsLeft()} left after the restart`);
+  assert.deepEqual(marksOf('profiles'), []);
+  // Taken over once: the hour passes as usual
+  await nextRun(HOUR);
+  assert.ok(marksOf('profiles').length > 0);
+});
+
+test('a state from before the budget was stored still works', async () => {
+  await afterRace();
+  const { spentAt: _, ...old } = (await stateNow()) as any;
+  await cache.set('f1:refresh:state:v1', old, 86_400);
+  resetBackgroundBudget({ isRestart: true });
+  publishRound2();
+  await nextRun();
+  assert.deepEqual(coreRounds(), [['2']]);
+});
+
 test('a batch is not sent when the budget ends inside it', async () => {
   await afterRace();
   publishRound2();
@@ -1106,6 +1262,51 @@ test('broken profiles at the front do not block the others, and alone they are t
   assert.ok((await stateNow()).profiles?.isComplete);
 });
 
+// ── Slow requests ────────────────────────────────────────────────────────────
+
+test('a run with a slow site ends before the next call of the cron job, and later runs finish the profiles', async () => {
+  await afterRace();
+  publishRound2();
+  world.onOpen = () => new Promise((resolve) => setTimeout(resolve, 15_000));
+  const startedAt = Date.now() + 10 * MINUTE;
+  await nextRun();
+  assert.deepEqual(coreRounds(), [['2']]);
+  assert.ok(marksOf('profiles').length > 0, 'some profiles were renewed');
+  assert.ok(Date.now() - startedAt < 10 * MINUTE, `the run took ${Math.round((Date.now() - startedAt) / 1000)} s`);
+  world.onOpen = () => {};
+  for (let run = 0; run < 12 && !(await stateNow()).profiles?.isComplete; run++) await nextRun(30 * MINUTE);
+  assert.ok((await stateNow()).profiles?.isComplete);
+});
+
+test('a visitor of data that a run is loading gets it at the pace of visitors', async () => {
+  await afterRace();
+  publishRound2();
+  await cache.flush('f1:h2h:*');
+  const isLoading = new Promise<void>((resolve) => {
+    world.onJolpica = (path) => path === `/${world.season}/results?limit=100&offset=0` && resolve();
+  });
+  mock.timers.tick(10 * MINUTE);
+  const run = runRefresh();
+  await isLoading;
+  const askedAt = Date.now();
+  const { status, body } = await world.visit(`/api/head-to-head/${world.season}`);
+  assert.equal(status, 200);
+  assert.equal(body.completedRaces, 2);
+  assert.ok(Date.now() - askedAt < 2000, `the visitor waited ${Date.now() - askedAt} ms`);
+  await run;
+});
+
+test('a core stage requests the results of the season once', async () => {
+  await afterRace();
+  publishRound2();
+  world.clearLog();
+  await nextRun();
+  assert.deepEqual(coreRounds(), [['2']]);
+  const beforeMark = world.log.slice(0, world.log.indexOf('mark'));
+  const results = beforeMark.filter((line) => line.startsWith(`jolpica /${world.season}/results?`));
+  assert.deepEqual(results, [`jolpica /${world.season}/results?limit=100&offset=0`]);
+});
+
 // ── Redis ────────────────────────────────────────────────────────────────────
 
 describe('with Redis', () => {
@@ -1154,6 +1355,58 @@ describe('with Redis', () => {
     redis.mode = 'ok';
     await nextRun();
     assert.deepEqual(coreRounds(), [['2']]);
+  });
+
+  test('a late answer from before an outage does not make memory look like Redis, and the refresh comes back', async () => {
+    await afterRace();
+    publishRound2();
+    const stubbed = globalThis.fetch;
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let late: Promise<unknown> | undefined;
+    globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      if (/current\/next/.test(String(input)) && !late) {
+        late = cache.get('f1:late');
+        redis.mode = 'offline';
+        await cache.get('f1:fails');
+        release();
+        await late;
+      }
+      const answer = await stubbed(input, init);
+      if (String(init?.body).includes('f1:late')) await held;
+      return answer;
+    }) as typeof fetch;
+    await nextRun();
+    globalThis.fetch = stubbed;
+    assert.deepEqual(world.marks, []);
+    redis.mode = 'ok';
+    await nextRun();
+    assert.deepEqual(coreRounds(), [['2']]);
+  });
+
+  test('a profile is not sent when Redis was away for a part of its loading', async () => {
+    await afterRace();
+    publishRound2();
+    const stubbed = globalThis.fetch;
+    let hadOutage = false;
+    globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      if (/f1\/drivers\/[a-z_]+\/seasons/.test(String(input)) && !hadOutage) {
+        hadOutage = true;
+        redis.mode = 'offline';
+        await cache.get('f1:fails');
+        redis.mode = 'ok';
+        // The profile is loaded on both sides of the pause of a minute
+        await new Promise((resolve) => setTimeout(resolve, 61_000));
+        await cache.get('f1:works');
+      }
+      return stubbed(input, init);
+    }) as typeof fetch;
+    const { drivers } = await currentProfiles();
+    await nextRun();
+    globalThis.fetch = stubbed;
+    assert.ok(hadOutage);
+    const { profiles } = await stateNow();
+    assert.ok(!profiles?.done.includes(`driver:${drivers[0]}`) && profiles?.failed?.includes(`driver:${drivers[0]}`));
   });
 
   test('a run is skipped when the settings of Redis are unusable', async () => {

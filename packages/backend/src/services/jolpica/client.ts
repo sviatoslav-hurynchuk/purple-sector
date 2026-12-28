@@ -54,10 +54,15 @@ export interface JolpicaResponse<TableKey extends string, TableType> {
 interface JolpicaQueueItem {
   url: string;
   options: RequestInit;
-  retries: number;
+  /** How often a failed request may still be repeated. */
+  retriesLeft: number;
+  /** Repetitions so far. */
+  attempt: number;
   timeoutMs: number;
   /** Set by the caller, because a timer of any other request can send the item. */
   background: boolean;
+  /** When it entered the queue. */
+  waitingSince: number;
   /** Of the background budget, also set by the caller. */
   reserve: number;
   resolve: (res: Response) => void;
@@ -68,10 +73,18 @@ const VISITOR_QUEUE: JolpicaQueueItem[] = [];
 /** Sent only while no visitor is waiting. */
 const BACKGROUND_QUEUE: JolpicaQueueItem[] = [];
 let activeJolpicaCount = 0;
+/** One at most, so that slow answers to background requests leave a place for visitors. */
+let isBackgroundActive = false;
+let lastBackgroundAt = 0;
 const MAX_JOLPICA_CONCURRENCY = JOLPICA_LIMITS.MAX_CONCURRENCY;
-const MIN_JOLPICA_INTERVAL_MS = JOLPICA_LIMITS.MIN_INTERVAL_MS;
 const MAX_JOLPICA_QUEUE_CAPACITY = JOLPICA_LIMITS.MAX_QUEUE_CAPACITY;
-let nextScheduledJolpicaTime = 0;
+/**
+ * When the last requests really left, oldest first. Planned times would let the requests after a late timer bunch
+ * together. As many as background work may find within a minute: it is free again when the oldest is a minute old.
+ */
+let sentAt: number[] = [];
+/** Wakes the queue when the next request may leave. */
+let slotTimer: NodeJS.Timeout | undefined;
 /** After a 429 nothing is sent until this time. */
 let jolpicaPausedUntil = 0;
 
@@ -83,22 +96,6 @@ function pauseJolpica(res: Response): boolean {
   jolpicaPausedUntil = Math.max(jolpicaPausedUntil, Date.now() + pauseMs);
   console.warn(`[Jolpica] Rate limit reached, no requests for ${Math.round(pauseMs / 1000)}s.`);
   return true;
-}
-
-/**
- * Waits out a short pause and throws during a long one. The pause is checked again after waiting, because
- * another request can extend it. Each waiting request takes its own slot, so they do not leave all at once.
- */
-async function waitForJolpicaPause(url: string): Promise<void> {
-  for (let now = Date.now(); now < jolpicaPausedUntil; now = Date.now()) {
-    const pauseMs = jolpicaPausedUntil - now;
-    if (pauseMs > JOLPICA_LIMITS.MAX_PAUSE_WAIT_MS) {
-      throw new Error(`Jolpica API error: 429, paused for ${Math.ceil(pauseMs / 1000)}s — ${url}`);
-    }
-    const slot = Math.max(jolpicaPausedUntil, nextScheduledJolpicaTime);
-    nextScheduledJolpicaTime = slot + MIN_JOLPICA_INTERVAL_MS;
-    await new Promise((r) => setTimeout(r, slot - now));
-  }
 }
 
 function enqueueJolpicaRequest(
@@ -118,83 +115,133 @@ function enqueueJolpicaRequest(
       return;
     }
     const queue = background ? BACKGROUND_QUEUE : VISITOR_QUEUE;
-    queue.push({ url, options, retries, timeoutMs, background, reserve: backgroundReserve(), resolve, reject });
+    queue.push({
+      url,
+      options,
+      retriesLeft: retries,
+      attempt: 0,
+      timeoutMs,
+      background,
+      waitingSince: Date.now(),
+      reserve: backgroundReserve(),
+      resolve,
+      reject,
+    });
     processJolpicaQueue();
   });
 }
 
-/** Takes the next request to send. Background requests that would be refused are answered here, without a time slot. */
-function takeNextItem(): JolpicaQueueItem | undefined {
-  const visitor = VISITOR_QUEUE.shift();
-  if (visitor) return visitor;
-  for (let item = BACKGROUND_QUEUE.shift(); item; item = BACKGROUND_QUEUE.shift()) {
-    const refusal = backgroundRefusal(item.reserve);
-    if (!refusal) return item;
-    item.reject(refusal);
+/**
+ * When the next request may leave, apart from a pause. Background work also leaves room for visitors in the minute,
+ * but waits for that only for a limited time, counted from when the request was the first in its queue.
+ */
+function nextSlotAt({ background, waitingSince }: JolpicaQueueItem): number {
+  const { MIN_INTERVAL_MS, BACKGROUND_INTERVAL_MS, BACKGROUND_MAX_PER_MINUTE, BACKGROUND_MAX_WAIT_MS } = JOLPICA_LIMITS;
+  const last = sentAt.at(-1) ?? 0;
+  const soonest = last + MIN_INTERVAL_MS;
+  if (!background) return soonest;
+  const minuteIsFreeAt = sentAt.length < BACKGROUND_MAX_PER_MINUTE ? 0 : sentAt[0] + 60_000;
+  const firstSince = Math.max(waitingSince, lastBackgroundAt);
+  const latest = Math.max(firstSince + BACKGROUND_MAX_WAIT_MS, lastBackgroundAt + BACKGROUND_INTERVAL_MS, soonest);
+  return Math.min(Math.max(last + BACKGROUND_INTERVAL_MS, minuteIsFreeAt), latest);
+}
+
+/** The queue whose turn it is. Background requests that would be refused are answered here, without a time slot. */
+function nextQueue(): JolpicaQueueItem[] | undefined {
+  if (VISITOR_QUEUE.length > 0) return VISITOR_QUEUE;
+  while (BACKGROUND_QUEUE.length > 0) {
+    const refusal = backgroundRefusal(BACKGROUND_QUEUE[0].reserve);
+    if (!refusal) return BACKGROUND_QUEUE;
+    BACKGROUND_QUEUE.shift()!.reject(refusal);
   }
   return undefined;
 }
 
+/**
+ * Sends the next request, or sets a timer for the time when it may leave. A request stays in its queue until then, so
+ * a visitor who comes in the meantime goes first. Runs again after every change of the queues.
+ */
 function processJolpicaQueue(): void {
-  if (activeJolpicaCount >= MAX_JOLPICA_CONCURRENCY) return;
-  const item = takeNextItem();
-  if (!item) return;
-
+  clearTimeout(slotTimer);
+  // The clock of the computer can be set back. Otherwise every arriving request would start the wait again.
   const now = Date.now();
-  const scheduledTime = Math.max(now, nextScheduledJolpicaTime);
-  nextScheduledJolpicaTime = scheduledTime + MIN_JOLPICA_INTERVAL_MS;
-  const delay = Math.max(0, scheduledTime - now);
-
-  activeJolpicaCount++;
-
-  setTimeout(async () => {
-    try {
-      let lastError: unknown;
-      for (let attempt = 0; attempt <= item.retries; attempt++) {
-        // First, so that background work leaves at a pause instead of holding a place in the queue
-        if (item.background) spendBackgroundRequest(item.reserve);
-        await waitForJolpicaPause(item.url);
-        try {
-          const signal = AbortSignal.timeout(item.timeoutMs);
-          const res = await fetch(item.url, { ...item.options, signal });
-          const paused = res.status === 429 && pauseJolpica(res);
-          if (res.status === 429) {
-            pauseBackground(Number(res.headers.get('retry-after')));
-            if (item.background) {
-              await res.body?.cancel().catch(() => {});
-              item.reject(new BackgroundPausedError(`Jolpica API error: 429 — ${item.url}`));
-              return;
-            }
-          }
-          if ((res.status === 429 || res.status >= 500) && attempt < item.retries) {
-            await res.body?.cancel().catch(() => {});
-            if (paused) continue;
-            const backoff = 700 * Math.pow(1.5, attempt) + Math.random() * 200;
-            console.warn(
-              `[Jolpica] HTTP ${res.status} for ${item.url}. Backing off ${Math.round(backoff)}ms (attempt ${attempt + 1}/${item.retries})...`
-            );
-            await new Promise((r) => setTimeout(r, backoff));
-            continue;
-          }
-          item.resolve(res);
-          return;
-        } catch (err) {
-          lastError = err;
-          if (attempt < item.retries) {
-            const backoff = 700 * Math.pow(1.5, attempt);
-            console.warn(`[Jolpica] Network error for ${item.url}. Retrying in ${Math.round(backoff)}ms...`);
-            await new Promise((r) => setTimeout(r, backoff));
-          }
-        }
-      }
-      item.reject(lastError ?? new Error(`Failed to fetch ${item.url}`));
-    } catch (err) {
-      item.reject(err);
-    } finally {
-      activeJolpicaCount--;
-      processJolpicaQueue();
+  sentAt = sentAt.map((time) => Math.min(time, now));
+  lastBackgroundAt = Math.min(lastBackgroundAt, now);
+  const pauseMs = jolpicaPausedUntil - now;
+  if (pauseMs > JOLPICA_LIMITS.MAX_PAUSE_WAIT_MS) {
+    for (const { url, reject } of VISITOR_QUEUE.splice(0)) {
+      reject(new Error(`Jolpica API error: 429, paused for ${Math.ceil(pauseMs / 1000)}s — ${url}`));
     }
-  }, delay);
+  }
+  if (activeJolpicaCount >= MAX_JOLPICA_CONCURRENCY) return;
+  const queue = nextQueue();
+  if (!queue) return;
+  const next = queue[0];
+  if (next.background && isBackgroundActive) return;
+
+  next.waitingSince = Math.min(next.waitingSince, now);
+  const waitMs = Math.max(pauseMs, nextSlotAt(next) - now);
+  if (waitMs > 0) {
+    slotTimer = setTimeout(processJolpicaQueue, waitMs);
+    return;
+  }
+  void sendJolpicaRequest(queue.shift()!);
+  processJolpicaQueue();
+}
+
+/** Puts a failed request back to the front of its queue, so that a repetition keeps the pace like any other request. */
+function repeatJolpicaRequest(item: JolpicaQueueItem, afterMs: number): void {
+  item.retriesLeft--;
+  item.attempt++;
+  setTimeout(() => {
+    item.waitingSince = Date.now();
+    (item.background ? BACKGROUND_QUEUE : VISITOR_QUEUE).unshift(item);
+    processJolpicaQueue();
+  }, afterMs);
+}
+
+/** Everything up to the fetch has to stay synchronous, so that the noted time is the real one. */
+async function sendJolpicaRequest(item: JolpicaQueueItem): Promise<void> {
+  activeJolpicaCount++;
+  if (item.background) {
+    isBackgroundActive = true;
+    lastBackgroundAt = Date.now();
+  }
+  sentAt = [...sentAt, Date.now()].slice(-JOLPICA_LIMITS.BACKGROUND_MAX_PER_MINUTE);
+  const backoff = 700 * Math.pow(1.5, item.attempt);
+  try {
+    if (item.background) spendBackgroundRequest(item.reserve);
+    const res = await fetch(item.url, { ...item.options, signal: AbortSignal.timeout(item.timeoutMs) });
+    const paused = res.status === 429 && pauseJolpica(res);
+    if (res.status === 429) {
+      pauseBackground(Number(res.headers.get('retry-after')));
+      if (item.background) {
+        await res.body?.cancel().catch(() => {});
+        item.reject(new BackgroundPausedError(`Jolpica API error: 429 — ${item.url}`));
+        return;
+      }
+    }
+    if ((res.status === 429 || res.status >= 500) && item.retriesLeft > 0) {
+      await res.body?.cancel().catch(() => {});
+      // The queue itself waits for the end of a pause
+      const waitMs = paused ? 0 : backoff + Math.random() * 200;
+      if (!paused) console.warn(`[Jolpica] HTTP ${res.status} for ${item.url}. Retrying in ${Math.round(waitMs)}ms...`);
+      repeatJolpicaRequest(item, waitMs);
+      return;
+    }
+    item.resolve(res);
+  } catch (err) {
+    if (item.retriesLeft > 0 && !(err instanceof BackgroundPausedError)) {
+      console.warn(`[Jolpica] Network error for ${item.url}. Retrying in ${Math.round(backoff)}ms...`);
+      repeatJolpicaRequest(item, backoff);
+    } else {
+      item.reject(err);
+    }
+  } finally {
+    activeJolpicaCount--;
+    if (item.background) isBackgroundActive = false;
+    processJolpicaQueue();
+  }
 }
 
 export async function jolpicaFetch<T>(path: string, timeoutMs = 10000, retries = 3): Promise<T> {

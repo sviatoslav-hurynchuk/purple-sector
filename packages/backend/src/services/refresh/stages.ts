@@ -1,8 +1,16 @@
 import { readRaceSession } from '../../routes/openf1';
 import { readLaps, readNextRace, readPitStops, readRace, readSchedule } from '../../routes/races';
 import { isTitleUnknown, readConstructorStandings, readDriverStandings } from '../../routes/standings';
-import type { Race } from '../../types/f1';
-import { allowOlderValues, BackgroundPausedError, backgroundRequestsLeft, runInBackground } from '../background';
+import type { Race, SeasonReliabilityResponse } from '../../types/f1';
+import { getCurrentSeason } from '../../utils/season';
+import {
+  allowOlderValues,
+  allParts,
+  backgroundRequestCount,
+  BackgroundPausedError,
+  backgroundRequestsLeft,
+  runInBackground,
+} from '../background';
 import { cache } from '../cache';
 import { getSeasonHeadToHead } from '../head-to-head';
 import {
@@ -33,7 +41,16 @@ const MAX_FAILED_PROFILES = 2;
  * and the details of a race, so that the next results do not wait until the hour is over.
  */
 const RESERVED_REQUESTS = 80;
+/** One look at the standings is shorter than their minute, so the second or third normally finds them all. */
+const MAX_LOOKS_AT_STANDINGS = 3;
+/** Jolpica's own cache is 10 minutes old at most. If a race is missing for longer, it will not come with another try. */
+const MAX_TRIES_FOR_SEASON_RESULTS = 3;
 const DAY_MS = 86_400_000;
+/**
+ * Later in a run nothing that can wait is started, so that the run normally ends before the next one is due in 10
+ * minutes. With many visitors or a slow site it can take longer. Then one call of the cron job is dropped.
+ */
+const START_WORK_FOR_MS = 8 * 60_000;
 
 // ── Shared by the stages ─────────────────────────────────────────────────────
 
@@ -42,15 +59,24 @@ const DAY_MS = 86_400_000;
  * Redis can still hold the old one, so the stage must not go on to mark pages.
  */
 export async function load<T>(read: () => Promise<T>): Promise<T> {
+  const startedAt = Date.now();
   const value = await read();
-  if (!cache.isConnected()) throw new Error('Redis is not connected, so the new data is not stored.');
+  if (!cache.isConnected(startedAt)) throw new Error('Redis is not connected, so the new data is not stored.');
   return value;
 }
 
-/** The backend already has the new data. The site learns about it and builds the pages again. */
-async function renewPages(target: RefreshScope, paths: string[]): Promise<void> {
+/**
+ * The backend already has the new data. The site learns about it and builds the pages again. What is short-lived can
+ * be loaded right before that.
+ */
+async function renewPages(
+  target: RefreshScope,
+  paths: string[],
+  beforeOpening: () => Promise<void> = async () => {}
+): Promise<void> {
   await markOutdated(target);
   await new Promise((resolve) => setTimeout(resolve, MARK_DELAY_MS));
+  await beforeOpening();
   await openPages(paths);
 }
 
@@ -122,13 +148,12 @@ export function rememberSessions(
     Object.entries(state.details)
       .filter(([key]) => recentKeys.has(`${key}:race`))
       .map(([key, entry]) => {
-        // The laps hold the finishing positions. A state without the hash of their results is compared with the last one.
+        // The laps hold the finishing positions, the highlights name the winner and the retirements. A state without the hash of their results is compared with the last one.
         const results = loaded.get(`${key}:race`);
         const before = entry.lapsResults ?? state.sessions[`${key}:race`]?.hash;
-        const isCorrected = entry.laps && results !== undefined && before !== undefined && results !== before;
+        const isCorrected = (entry.laps || entry.openF1) && results !== undefined && before !== undefined && results !== before;
         // Due at once and not with the next daily check. Earlier failures have nothing to do with it.
-        const { pitStops, openF1 } = entry;
-        return [key, isCorrected ? { laps: false, pitStops, openF1, checkedAt: 0 } : entry];
+        return [key, isCorrected ? { laps: false, pitStops: entry.pitStops, openF1: false, checkedAt: 0 } : entry];
       })
   );
   return { ...state, sessions, details };
@@ -158,8 +183,8 @@ async function loadCore(season: string, rounds: string[]): Promise<{ standings: 
     }
   }
 
-  await load(() => getSeasonHeadToHead(season));
-  const reliability = await load(() => getSeasonReliability(season));
+  const raced = rounds.filter((round) => sessions.has(sessionKey(season, round, 'race')));
+  const reliability = await loadComparisons(season, raced);
   await load(() => getSeasonDrivers(season));
   const teams = await load(() => getSeasonConstructors(season));
   await load(() =>
@@ -177,6 +202,36 @@ async function loadCore(season: string, rounds: string[]): Promise<{ standings: 
   return { standings, sessions };
 }
 
+/** Tries for races that were missing from the season results. Kept for a race that never came, so that it is final. */
+const triesForRace = new Map<string, number>();
+
+/**
+ * Together, because both need all results of the season: up to six requests, which they then share. Throws when one of
+ * the given races is missing. The season results have an address of their own and can come from Jolpica's cache, which
+ * is older than the race, and the hashes would then say that everything is done.
+ */
+async function loadComparisons(season: string, raced: string[] = []): Promise<SeasonReliabilityResponse> {
+  const [headToHead, reliability] = await load(() =>
+    allParts([getSeasonHeadToHead(season), getSeasonReliability(season)])
+  );
+  const included = new Set(reliability.matrix.rounds.map(({ round }) => String(round)));
+  // Head-to-head has only a count. Both are built from the same list, so a lower one comes from an older list.
+  const isOlder = headToHead.completedRaces < reliability.completedRaces;
+  const missing = raced.filter((round) => !included.has(round) || isOlder);
+  for (const round of raced) if (!missing.includes(round)) triesForRace.delete(`${season}:${round}`);
+
+  let canTryAgain = false;
+  for (const round of missing) {
+    const key = `${season}:${round}`;
+    const tries = (triesForRace.get(key) ?? 0) + 1;
+    triesForRace.set(key, tries);
+    if (tries <= MAX_TRIES_FOR_SEASON_RESULTS) canTryAgain = true;
+  }
+  if (canTryAgain) throw new Error(`The season results do not include round ${missing.join(', ')} yet.`);
+  if (missing.length > 0) console.warn(`[Refresh] Goes on without round ${missing.join(', ')} in the season results.`);
+  return reliability;
+}
+
 export async function loadStandings(season: string, round?: string): Promise<void> {
   const drivers = await load(() => readDriverStandings(season, round));
   const constructors = await load(() => readConstructorStandings(season, round));
@@ -187,8 +242,7 @@ export async function loadStandings(season: string, round?: string): Promise<voi
 
 async function loadFinishedSeason(season: string): Promise<void> {
   const { data: races } = await load(() => readSchedule(season));
-  await load(() => getSeasonHeadToHead(season));
-  await load(() => getSeasonReliability(season));
+  await loadComparisons(season);
   await load(() => getSeasonConstructors(season));
   await loadStandings(season);
   // The home page sums up the season with its last race when no next race is known
@@ -299,6 +353,10 @@ const profileKey = ({ kind, id }: Profile) => `${kind}:${id}`;
 /** Whether work that can wait may go on. */
 export const hasSpareRequests = () => backgroundRequestsLeft() > RESERVED_REQUESTS;
 
+/** Whether a run that began at the given time may start more of the work that can wait. */
+export const canStartMore = (runStartedAt: number) =>
+  hasSpareRequests() && Date.now() - runStartedAt < START_WORK_FOR_MS;
+
 /**
  * Runs work that can wait. The check above is not enough: one page can need a dozen requests, and stale copies are
  * renewed after their reader has gone on.
@@ -310,6 +368,29 @@ export async function loadProfile({ kind, id }: Profile): Promise<void> {
     kind === 'driver' ? getDriverProfile(id) : getConstructorProfile(id)
   );
   if (profile?.isIncomplete) throw new Error('The profile is incomplete.');
+}
+
+export const previousOf = (season: string) => String(Number(season) - 1);
+
+/** Season of the results pages without a season in the address: the last one until the new one has standings. */
+export async function seasonWithStandings(): Promise<string> {
+  const season = getCurrentSeason();
+  const { data } = await readDriverStandings(season);
+  return data.standings.length > 0 ? season : previousOf(season);
+}
+
+/**
+ * Loads the standings that the site asks for with every profile: to see whether the profile is current, and on team
+ * pages also to show them. Repeated until nothing had to be loaded, because one list can expire while another is on
+ * its way. Limited, because a list that cannot be stored would be loaded again and again.
+ */
+export async function loadProfileStandings(hasTeams: boolean): Promise<void> {
+  for (let look = 0; look < MAX_LOOKS_AT_STANDINGS; look++) {
+    const requestsBefore = backgroundRequestCount();
+    if (hasTeams) await loadStandings(await seasonWithStandings());
+    await currentProfiles();
+    if (backgroundRequestCount() === requestsBefore) return;
+  }
 }
 
 /** Whether profiles do not match the standings that the core stage sent last, and some of them can be loaded now. */
@@ -347,10 +428,18 @@ export async function refreshProfiles(
   const sendBatch = async () => {
     const idsOf = (kind: Profile['kind']) => batch.filter((profile) => profile.kind === kind).map(({ id }) => id);
     const target = { drivers: idsOf('driver'), teams: idsOf('team') };
-    await renewPages({ scope: 'profiles', ...target }, [
+    const paths = [
       ...target.drivers.map((id) => `/drivers/${id}`),
       ...target.teams.map((id) => `/constructors/${id}`),
-    ]);
+    ];
+    // Copies are good enough, as for the site
+    const loadLists = () => allowOlderValues(() => loadProfileStandings(target.teams.length > 0));
+    await renewPages({ scope: 'profiles', ...target }, paths, () =>
+      // Not even a pause may stop it here: the pages are marked already, so they are opened and remembered
+      keepReserve(loadLists).catch((err: unknown) =>
+        console.warn('[Refresh] Standings for profiles not loaded.', err instanceof Error ? err.message : err)
+      )
+    );
     const sent = batch.map(profileKey);
     done.push(...sent);
     failed = failed.filter((key) => !sent.includes(key));
@@ -360,7 +449,7 @@ export async function refreshProfiles(
 
   let failures = 0;
   for (const profile of pending) {
-    if (!hasSpareRequests()) break;
+    if (!canStartMore(now)) break;
     try {
       await keepReserve(() => loadProfile(profile));
       batch.push(profile);

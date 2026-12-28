@@ -43,7 +43,7 @@ let redisFetch: typeof fetch | undefined;
 let clock: NodeJS.Immediate;
 let allowRealRequests = () => {};
 
-// Mocked timers driven at full speed, so that the 260 ms between Jolpica requests cost nothing.
+// Mocked timers driven at full speed, so that the time between Jolpica requests costs nothing.
 // The clock only moves forward, because the request queues remember it between tests.
 before(() => {
   // Requests left in the queues by a finished test must not reach the real APIs. They would also hold up the next test.
@@ -634,10 +634,10 @@ test('background work in the queue neither refuses nor delays a visitor', async 
     Promise.allSettled(Array.from({ length: 210 }, (_, i) => jolpicaFetch(`/background/${i}`)))
   );
   await jolpicaFetch('/visitor');
-  // Two background requests already have their slots when the visitor comes
-  assert.ok(sent.findIndex((url) => url.includes('/visitor')) <= 2, `sent as number ${sent.length}`);
+  // Only the first background request has left when the visitor comes. The others wait for their time in the queue.
+  assert.ok(sent.findIndex((url) => url.includes('/visitor')) <= 1, `sent as number ${sent.length}`);
   const refused = (await background).filter((result) => result.status === 'rejected');
-  assert.equal(refused.length, 210 - 2 - JOLPICA_LIMITS.MAX_BACKGROUND_WAITING);
+  assert.equal(refused.length, 210 - 1 - JOLPICA_LIMITS.MAX_BACKGROUND_WAITING);
   assert.ok(refused.every(({ reason }) => reason instanceof BackgroundPausedError));
 });
 

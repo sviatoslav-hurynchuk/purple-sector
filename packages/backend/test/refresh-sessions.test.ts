@@ -80,7 +80,7 @@ test('checks on every run stop right after 12 hours', () => {
   const ended = at('2027-03-07T17:00:00Z');
   const edge = ended + 12 * HOUR;
   assert.equal(isDue(ended, edge, edge), true);
-  assert.equal(isDue(ended, edge, edge + 600_000), false);
+  assert.equal(isDue(ended, edge, edge + 1), false);
 });
 
 test('after 12 hours a session is due once a day', () => {

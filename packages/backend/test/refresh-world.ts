@@ -51,6 +51,7 @@ export class World {
   pitStops: any[] = [];
   openF1Laps: any[] = [];
   radio: any[] = [];
+  raceControl: any[] = [];
   hasNextRace = true;
 
   /** Answers matching requests with a status, or never. */
@@ -97,6 +98,7 @@ export class World {
   finish(round: string, winner = 'norris', season = this.season): void {
     const order = winner === 'norris' ? ['norris', 'hamilton'] : ['hamilton', 'norris'];
     this.results[`${season}:${round}`] = order.map((id, i) => ({
+      number: id === 'norris' ? '4' : '44',
       position: String(i + 1),
       positionText: String(i + 1),
       points: i ? '18' : '25',
@@ -314,6 +316,7 @@ export class World {
       return lap ? this.openF1Laps.filter((entry) => entry.lap_number === Number(lap)) : this.openF1Laps;
     }
     if (path.startsWith('/team_radio')) return this.radio;
+    if (path.startsWith('/race_control')) return this.raceControl;
     return [];
   }
 }

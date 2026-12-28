@@ -20,9 +20,22 @@ export const JOLPICA_LIMITS = {
   MAX_CONCURRENCY: 2,
   /** Minimum interval in milliseconds between requests. Jolpica allows 4 per second (and 500 per hour). */
   MIN_INTERVAL_MS: 260,
-  /** Maximum backlog queue capacity before rejecting excess calls */
+  /**
+   * Background requests leave at least this long after any other one, and only while fewer than the number below left
+   * within the last minute, those of visitors included. The maintainer of Jolpica recommends about 20 a minute
+   * (https://github.com/jolpica/jolpica-f1/discussions/453). That this is already a sliding limit is an assumption
+   * from our own runs: one at exactly 20 a minute got a 429. The rest is room for visitors.
+   */
+  BACKGROUND_INTERVAL_MS: 4_000,
+  BACKGROUND_MAX_PER_MINUTE: 15,
+  /**
+   * The next background request leaves after this long even if visitors fill the minute. Otherwise a run would never
+   * end, and every call of the cron job would be dropped because of it.
+   */
+  BACKGROUND_MAX_WAIT_MS: 20_000,
+  /** Visitor requests that may wait. Approximate, like the next one: a request to be repeated comes back unchecked. */
   MAX_QUEUE_CAPACITY: 200,
-  /** Background requests that may wait. 50 leave within 13 seconds, and one profile or race needs at most a dozen. */
+  /** Background requests that may wait. 50 leave within 200 seconds, and one profile or race needs at most a dozen. */
   MAX_BACKGROUND_WAITING: 50,
   /** Longest pause requested by a 429 that is waited out. During a longer one requests fail at once. */
   MAX_PAUSE_WAIT_MS: 5_000,

@@ -122,6 +122,35 @@ test('a failing Redis is reported as disconnected, left alone, and retried after
   assert.equal(cache.isConnected(), true);
 });
 
+test('a command from before a failure that succeeds after it does not end the pause', async () => {
+  const stubbed = globalThis.fetch;
+  let release = () => {};
+  const held = new Promise<void>((resolve) => (release = resolve));
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const isSlow = String(init?.body).includes('f1:slow');
+    const answer = await stubbed(input, init);
+    if (isSlow) await held;
+    return answer;
+  }) as typeof fetch;
+  const startedAt = Date.now();
+  const slow = cache.get('f1:slow');
+  await settle();
+  redis.mode = 'quota';
+  await cache.get('f1:a');
+  release();
+  await slow;
+  assert.equal(cache.isConnected(), false, 'the pause goes on');
+  await cache.set('f1:only-memory', 1, 3600);
+
+  redis.mode = 'ok';
+  advance(MINUTE + 1);
+  assert.equal(cache.isConnected(), false, 'nobody has asked Redis yet');
+  await cache.get('f1:b');
+  assert.equal(cache.isConnected(), true);
+  assert.equal(cache.isConnected(startedAt), false, 'a pause since then can have kept values in memory');
+  assert.equal(cache.isConnected(Date.now()), true);
+});
+
 const grandPrix = {
   season: '2026',
   round: '23',

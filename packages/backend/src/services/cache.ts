@@ -64,7 +64,8 @@ export interface ICacheService {
   set(key: string, value: unknown, ttlSeconds: number): Promise<void>;
   del(key: string): Promise<void>;
   flush(pattern?: string): Promise<number>;
-  isConnected(): boolean;
+  /** Whether values go to Redis. With a time: whether they have done so without a break since then. */
+  isConnected(since?: number): boolean;
   getStats(): CacheStats;
 
   /**
@@ -111,7 +112,7 @@ abstract class BaseCacheService implements ICacheService {
 
   abstract get<T>(key: string): Promise<T | null>;
   abstract set(key: string, value: unknown, ttlSeconds: number): Promise<void>;
-  abstract isConnected(): boolean;
+  abstract isConnected(since?: number): boolean;
   abstract acquireLock(key: string, ttlSeconds: number, ownerToken?: string): Promise<string | null>;
   abstract releaseLock(key: string, ownerToken?: string): Promise<boolean>;
   abstract getEntry<T>(key: string): Promise<CacheEntry<T> | null>;
@@ -459,7 +460,7 @@ class RedisCacheService extends BaseCacheService {
 
   async ping(): Promise<boolean> {
     try {
-      this.connected = (await this.client.ping()) === 'PONG';
+      this.connected = (await this.client.ping()) === 'PONG' && Date.now() >= this.retryRedisAt;
     } catch {
       this.connected = false;
     }
@@ -475,8 +476,11 @@ class RedisCacheService extends BaseCacheService {
 
     try {
       const result = await command();
-      if (!this.connected) console.log('[Cache] Redis is available again.');
-      this.connected = true;
+      // A command from before a failure can succeed after it. The pause goes on, and values stay in memory meanwhile.
+      if (Date.now() >= this.retryRedisAt) {
+        if (!this.connected) console.log('[Cache] Redis is available again.');
+        this.connected = true;
+      }
       return result;
     } catch (err) {
       this.retryRedisAt = Date.now() + CACHE_MEMORY.REDIS_RETRY_SECONDS * 1000;
@@ -603,8 +607,8 @@ class RedisCacheService extends BaseCacheService {
     );
   }
 
-  isConnected(): boolean {
-    return this.connected;
+  isConnected(since = Date.now()): boolean {
+    return this.connected && this.retryRedisAt <= since;
   }
 }
 
@@ -650,7 +654,7 @@ export const cache: ICacheService = {
   set: (key: string, value: unknown, ttlSeconds: number) => cacheInstance.set(key, value, ttlSeconds),
   del: (key: string) => cacheInstance.del(key),
   flush: (pattern?: string) => cacheInstance.flush(pattern),
-  isConnected: () => cacheInstance.isConnected(),
+  isConnected: (since?: number) => cacheInstance.isConnected(since),
   getStats: () => cacheInstance.getStats(),
   swr: <T>(key: string, fetcher: () => Promise<T>, options: SwrOptions<T>) =>
     cacheInstance.swr(key, fetcher, options),

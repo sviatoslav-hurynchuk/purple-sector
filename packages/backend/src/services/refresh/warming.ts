@@ -1,7 +1,6 @@
 /** Opens the main pages after a deploy of the site, because Vercel then drops every stored page. */
 
 import { readNextRace, readRace, readSchedule } from '../../routes/races';
-import { readDriverStandings } from '../../routes/standings';
 import { getCurrentSeason } from '../../utils/season';
 import { BackgroundPausedError } from '../background';
 import { cache } from '../cache';
@@ -11,19 +10,25 @@ import { getRaceHighlights } from '../openf1';
 import { getSeasonReliability } from '../reliability';
 import { logFailure } from './failure';
 import { bothForms, corePaths, openPages, siteVersion } from './site';
-import { hasSpareRequests, keepReserve, load, loadProfile, loadStandings } from './stages';
+import {
+  canStartMore,
+  hasSpareRequests,
+  keepReserve,
+  load,
+  loadProfile,
+  loadProfileStandings,
+  loadStandings,
+  previousOf,
+  seasonWithStandings,
+} from './stages';
 import { saveState, type RefreshState } from './state';
 
-/** Later in a run no page is started, so that the run ends before the next one is due. */
-const START_PAGES_FOR_MS = 8 * 60_000;
 /** A restart opens at most this many pages again. Each save is a Redis command. */
 const PAGES_PER_SAVE = 10;
 /** After this many failures in a row the source or the site is probably down, and going on would skip every page. */
 const MAX_FAILURES_IN_A_ROW = 3;
 
 // ── The pages ────────────────────────────────────────────────────────────────
-
-const previousOf = (season: string) => String(Number(season) - 1);
 
 /**
  * The most visited pages first. Profiles are named like in the state. Laps and pit stops are left out, because their
@@ -76,18 +81,10 @@ async function loadPageData(path: string): Promise<void> {
   return loadResultsPage(page, season ?? (await seasonWithStandings()));
 }
 
-/** Season of the results pages without a season in the address: the last one until the new one has standings. */
-async function seasonWithStandings(): Promise<string> {
-  const season = getCurrentSeason();
-  const { data } = await readDriverStandings(season);
-  return data.standings.length > 0 ? season : previousOf(season);
-}
-
 async function loadProfilePage(kind: 'driver' | 'team', id: string): Promise<void> {
   await loadProfile({ kind, id });
-  if (kind === 'team') await loadStandings(await seasonWithStandings());
-  // The site asks whether the profile is current. Last, because these standings can expire after a minute.
-  await currentProfiles();
+  // Last, because these standings can expire after a minute
+  await loadProfileStandings(kind === 'team');
 }
 
 async function loadCalendarPage(givenSeason: string | undefined, round: string | undefined): Promise<void> {
@@ -143,7 +140,7 @@ async function warm(state: RefreshState, now: number, version?: string): Promise
     console.log(`[Refresh] Opens the pages of a new site version, ${warming.next} of ${paths.length} done.`);
     let failures = 0;
     while (warming.next < paths.length) {
-      if (!hasSpareRequests() || Date.now() - now >= START_PAGES_FOR_MS) break;
+      if (!canStartMore(now)) break;
       const path = paths[warming.next];
       try {
         await load(() => loadPageData(path));

@@ -2,6 +2,7 @@ import type { Race, SessionScheduleOverride, SessionScheduleStatus, F1Session } 
 import type { OpenF1Session, OpenF1RaceControl } from '../types/openf1-types';
 import { openF1Fetch } from './openf1';
 import { isRaceWeekend } from './jolpica';
+import { allowOlderValues } from './background';
 import { cache } from './cache';
 
 interface SessionTargetConfig {
@@ -195,6 +196,60 @@ function parseGmtOffsetToMinutes(offsetStr?: string): number {
   return isNeg ? -totalMinutes : totalMinutes;
 }
 
+// ── Last known corrections ───────────────────────────────────────────────────
+
+/**
+ * What OpenF1 last said about each race, used while it does not answer, for example during live sessions. Also in
+ * Redis for the time after a restart, but read there only after a failure and written only after a change.
+ */
+const knownOverrides = new Map<string, SessionScheduleOverride[]>();
+const knownKey = (race: Race) => `f1:schedule:overrides:known:v1:${race.season}:${race.round}`;
+
+/** For tests. */
+export function forgetKnownOverrides(): void {
+  knownOverrides.clear();
+}
+
+function startOf({ date, time = '12:00:00Z' }: F1Session): number {
+  return Date.parse(`${date}T${time.endsWith('Z') ? time : `${time}Z`}`);
+}
+
+/** Without corrections of a start that Jolpica has changed since. */
+async function readKnownOverrides(race: Race): Promise<SessionScheduleOverride[]> {
+  const key = knownKey(race);
+  let known = knownOverrides.get(key);
+  if (!known) {
+    // Also in a fresh run: older is better than nothing
+    known = (await allowOlderValues(() => cache.get<SessionScheduleOverride[]>(key))) ?? [];
+    knownOverrides.set(key, known);
+  }
+  return known.flatMap((override) => {
+    const target = SESSION_TARGETS.find(({ code }) => code === override.sessionCode);
+    const session = target?.getSession(race);
+    if (!target || session?.date !== override.originalDate || session.time !== override.originalTime) return [];
+    const start = startOf({ date: override.revisedDate, time: override.revisedTime });
+    return [{ ...override, isCompleted: override.isCompleted || Date.now() > start + target.durationMinutes * 60_000 }];
+  });
+}
+
+async function rememberOverrides(race: Race, overrides: SessionScheduleOverride[]): Promise<void> {
+  const key = knownKey(race);
+  const raceOverride = overrides.find(({ sessionCode }) => sessionCode === 'RACE');
+  const revised = raceOverride ? startOf({ date: raceOverride.revisedDate, time: raceOverride.revisedTime }) : 0;
+  // A few hours after the start the race is over and nobody needs its start any more
+  const secondsLeft = Math.ceil((Math.max(startOf(race), revised || 0) + 4 * 3_600_000 - Date.now()) / 1000);
+  if (!(secondsLeft > 0)) return void knownOverrides.delete(key);
+
+  const before = knownOverrides.get(key);
+  // Without what is different in every look
+  const content = (list: SessionScheduleOverride[]) =>
+    JSON.stringify(list.map(({ lastUpdated: _, isCompleted: __, ...rest }) => rest));
+  if (before && content(before) === content(overrides)) return;
+  knownOverrides.set(key, overrides);
+  if (overrides.length > 0) await cache.set(key, overrides, secondsLeft);
+  else await cache.del(key);
+}
+
 /**
  * Detects discrepancies between Jolpica scheduled times and OpenF1 official times,
  * and parses FIA Race Control messages for real-time start delays.
@@ -222,13 +277,16 @@ export async function detectScheduleOverrides(
     return cached;
   }
 
+  const store = async (overrides: SessionScheduleOverride[]) => {
+    await cache.set(cacheKey, overrides, ttl);
+    await rememberOverrides(race, overrides);
+    return overrides;
+  };
+
   try {
-    // 1. Fetch OpenF1 sessions for this year
-    const openF1Sessions = await openF1Fetch<OpenF1Session>('/sessions', { year: seasonNum }).catch(() => []);
-    if (!openF1Sessions || openF1Sessions.length === 0) {
-      await cache.set(cacheKey, [], ttl);
-      return [];
-    }
+    // 1. Fetch OpenF1 sessions for this year. An empty answer is an answer: it clears earlier corrections.
+    const openF1Sessions = await openF1Fetch<OpenF1Session>('/sessions', { year: seasonNum });
+    if (openF1Sessions.length === 0) return await store([]);
 
     // 2. Correlate sessions for this Grand Prix weekend
     const jDate = race.date; // e.g. "2025-10-05"
@@ -262,10 +320,7 @@ export async function detectScheduleOverrides(
       meetingSessions = openF1Sessions.filter((s) => withinWeekend(s));
     }
 
-    if (meetingSessions.length === 0) {
-      await cache.set(cacheKey, [], ttl);
-      return [];
-    }
+    if (meetingSessions.length === 0) return await store([]);
 
     const overrides: SessionScheduleOverride[] = [];
     const pad = (n: number) => n.toString().padStart(2, '0');
@@ -308,7 +363,7 @@ export async function detectScheduleOverrides(
       try {
         const rcEvents = await openF1Fetch<OpenF1RaceControl>('/race_control', {
           session_key: matchedOpenF1.session_key,
-        }).catch(() => []);
+        });
 
         if (rcEvents.length > 0) {
           // Look for delay notices in recent race control messages
@@ -358,7 +413,12 @@ export async function detectScheduleOverrides(
           }
         }
       } catch {
-        // Race control lookup failure is non-fatal; proceed with timetable comparison
+        // The timetable has answered. Only what race control said before is not in it.
+        const known = (await readKnownOverrides(race)).find(({ sessionCode }) => sessionCode === target.code);
+        if (known?.lastNotice && !matchedOpenF1.is_cancelled) {
+          overrides.push(known);
+          continue;
+        }
       }
 
       if (isDelayedOrRescheduled) {
@@ -397,11 +457,12 @@ export async function detectScheduleOverrides(
       }
     }
 
-    await cache.set(cacheKey, overrides, ttl);
-    return overrides;
+    return await store(overrides);
   } catch (err) {
     console.warn('[ScheduleDetector] Error detecting schedule overrides:', err instanceof Error ? err.message : err);
-    return [];
+    const known = await readKnownOverrides(race);
+    await cache.set(cacheKey, known, ttl);
+    return known;
   }
 }
 
