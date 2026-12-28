@@ -20,6 +20,29 @@ import { setCacheHeaders, isStrict, sendIncomplete } from '../utils/http';
 
 const router: Router = Router();
 
+/**
+ * Loads the full race dataset through the copy that the route serves. Loader and options belong together:
+ * whether the answer may be stored is known only after this very load.
+ */
+export function readRaceSession(season: string, round: string) {
+  let mayGrow = false;
+  return cache.swr(
+    `f1:swr:openf1:race:v2:${season}:${round}`,
+    async () => {
+      const data = await getRaceSessionData(season, round);
+      mayGrow = await canRaceDataGrow(season, round, data);
+      return data;
+    },
+    {
+      // Only completed races are stored, so there is nothing to gain from rewriting megabytes every minute
+      softTtlSeconds: CACHE_TTL.SIX_HOURS,
+      hardTtlSeconds: CACHE_TTL.ONE_DAY,
+      // While parts can still appear, only the copy of getRaceSessionData is used, which lives five minutes.
+      shouldCache: (data) => Boolean(data?.isComplete) && !mayGrow,
+    }
+  );
+}
+
 /** Time for the CDN to start answering. The download itself takes as long as the listener's connection needs. */
 const AUDIO_PROXY_TIMEOUT_MS = 10_000;
 
@@ -44,26 +67,10 @@ const handleRaceSession = async (req: Request, res: Response): Promise<void> => 
       return;
     }
 
-    let mayGrow = false;
-    const swrKey = `f1:swr:openf1:race:v2:${season}:${round}`;
-    const result = await cache.swr(
-      swrKey,
-      async () => {
-        const data = await getRaceSessionData(season, round);
-        mayGrow = await canRaceDataGrow(season, round, data);
-        return data;
-      },
-      {
-        // Only completed races are stored, so there is nothing to gain from rewriting megabytes every minute
-        softTtlSeconds: CACHE_TTL.SIX_HOURS,
-        hardTtlSeconds: CACHE_TTL.ONE_DAY,
-        // While parts can still appear, only the copy of getRaceSessionData is used, which lives five minutes.
-        shouldCache: (data) => Boolean(data?.isComplete) && !mayGrow,
-      }
-    );
+    const result = await readRaceSession(season, round);
 
     // Again, because the loader does not run for a stored or shared answer
-    mayGrow = await canRaceDataGrow(season, round, result.data);
+    const mayGrow = await canRaceDataGrow(season, round, result.data);
     if (isStrict(req) && (result.data ? !result.data.isComplete || (mayGrow && result.data.laps.length === 0) : mayGrow)) {
       sendIncomplete(res);
       return;

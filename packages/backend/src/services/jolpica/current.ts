@@ -1,3 +1,4 @@
+import { allParts } from '../background';
 import { getCurrentSeason } from './client';
 import { CONSTRUCTOR_REGISTRY, getSeasonConstructors, normalizeConstructorId } from './constructors';
 import { DRIVER_2026_REGISTRY, getSeasonDrivers, normalizeDriverId } from './drivers';
@@ -10,7 +11,7 @@ import { getConstructorStandings, getDriverStandings } from './standings';
  */
 export async function currentProfiles(): Promise<{ drivers: string[]; teams: string[] }> {
   const season = getCurrentSeason();
-  const [drivers, teams, driverStandings, teamStandings] = await Promise.all([
+  const [drivers, teams, driverStandings, teamStandings] = await allParts([
     getSeasonDrivers(season),
     getSeasonConstructors(season),
     getDriverStandings(season),

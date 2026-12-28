@@ -15,6 +15,8 @@ import type {
   ConstructorRoundResult,
   ConstructorRoundCarResult,
 } from '../types/f1';
+import { allParts, freshSince, guardWrite } from './background';
+import { cache } from './cache';
 import {
   getRaceSchedule,
   jolpicaFetch,
@@ -203,7 +205,8 @@ export async function getSeasonReliability(
       // Past seasons are immutable -> 24 hours
       if (s !== getCurrentSeason()) return TTL.H2H;
       // Active season -> 60s during race weekend, 15m otherwise
-      return isRaceWeekend() ? 60 : 15 * 60;
+      // What a refresh stored has to last until the pages are rebuilt, and the refresh renews it after changes
+      return isRaceWeekend() && freshSince() === undefined ? 60 : 15 * 60;
     },
     async () => {
       // 1. Fetch race schedule for season round metadata
@@ -229,7 +232,7 @@ export async function getSeasonReliability(
             jolpicaFetch<JolpicaResultsResponse>(`/${s}/results?limit=100&offset=${offset}`)
           );
         }
-        const pages = await Promise.all(pagePromises);
+        const pages = await allParts(pagePromises);
         for (const p of pages) {
           if (p.MRData.RaceTable.Races) {
             allResultRaces.push(...p.MRData.RaceTable.Races);
@@ -766,6 +769,19 @@ export async function getSeasonReliability(
   );
 }
 
+const historyKey = (constructorId: string, season: number | string) =>
+  `f1:reliability:history:v3:${constructorId.toLowerCase()}:${season}`;
+
+/**
+ * Deletes the histories of a season after its reliability was renewed. They are rebuilt from cached seasons, while
+ * loading them fresh would request four finished seasons again.
+ */
+export async function dropReliabilityHistories(season: string, constructorIds: string[]): Promise<void> {
+  const keys = [...new Set(constructorIds.map((id) => historyKey(id, season)))];
+  // Guarded, so that a visitor who read the old season before cannot store its history after this
+  await allParts(keys.map((key) => guardWrite(key)(() => cache.del(key))));
+}
+
 /**
  * Returns multi-season reliability history and active-season detailed breakdown
  * for a specific constructor across recent seasons (up to 5 seasons).
@@ -776,7 +792,7 @@ export async function getConstructorMultiSeasonReliability(
 ): Promise<ConstructorMultiSeasonReliabilityResponse | null> {
   const currentSeasonStr = getCurrentSeason();
   const activeSeason = season ? Number(season) : Number(currentSeasonStr);
-  const cacheKey = `f1:reliability:history:v3:${constructorId.toLowerCase()}:${activeSeason}`;
+  const cacheKey = historyKey(constructorId, activeSeason);
 
   // Analyze active season plus up to 4 preceding seasons (5 total)
   const seasonsToFetch: number[] = [];

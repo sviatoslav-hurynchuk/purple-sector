@@ -625,21 +625,23 @@ export async function connectRedis(): Promise<void> {
   try {
     const redisService = new RedisCacheService(url, token);
     const ok = await redisService.ping();
-
-    if (ok) {
-      console.log('[Cache] Upstash Redis connected successfully.');
-      cacheInstance = redisService;
-    } else {
-      console.warn('[Cache] Upstash Redis ping failed. Falling back to in-memory cache.');
-      cacheInstance = new MemoryCacheService();
-    }
+    // Also without an answer: it works from its own memory and connects by itself when Redis is back
+    cacheInstance = redisService;
+    if (ok) console.log('[Cache] Upstash Redis connected successfully.');
+    else console.warn('[Cache] Upstash Redis does not answer. Using memory until it is back.');
   } catch (err) {
     console.warn(
-      '[Cache] Failed to connect to Redis. Falling back to in-memory cache:',
+      '[Cache] Redis cannot be used with these settings. Falling back to in-memory cache:',
       err instanceof Error ? err.message : err
     );
     cacheInstance = new MemoryCacheService();
   }
+}
+
+/** Redis is set up, but its client could not be created, so only this process knows what the cache holds. */
+export function isRedisMissing(): boolean {
+  const isConfigured = process.env['UPSTASH_REDIS_REST_URL'] && process.env['UPSTASH_REDIS_REST_TOKEN'];
+  return Boolean(isConfigured) && !(cacheInstance instanceof RedisCacheService);
 }
 
 /** Proxy object delegating calls dynamically to active cacheInstance */

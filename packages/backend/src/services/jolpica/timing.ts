@@ -5,6 +5,7 @@ import type {
   DriverLapSummary,
   RaceLapsResponse,
 } from '../../types/f1';
+import { fallbackForVisitors } from '../background';
 import {
   TTL,
   getCurrentSeason,
@@ -68,7 +69,7 @@ export async function getRacePitStops(
       if (s !== getCurrentSeason()) return TTL.PIT_STOPS;
 
       // For current season, check if the race has official results completed
-      const race = await getRaceResult(s, r).catch(() => null);
+      const race = await getRaceResult(s, r).catch(fallbackForVisitors(null));
       const isCompleted =
         race &&
         'Results' in race &&
@@ -126,7 +127,7 @@ export async function getRaceLaps(
       if (s !== getCurrentSeason()) return TTL.LAPS;
 
       // For current season, check if the race has official results completed
-      const race = await getRaceResult(s, r).catch(() => null);
+      const race = await getRaceResult(s, r).catch(fallbackForVisitors(null));
       const isCompleted =
         race &&
         'Results' in race &&

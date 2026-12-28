@@ -1,6 +1,6 @@
 import { test, beforeEach, afterEach, mock } from 'node:test';
 import assert from 'node:assert/strict';
-import { cache } from '../src/services/cache';
+import { cache, connectRedis } from '../src/services/cache';
 import { cacheRefresher } from '../src/services/cache-refresher';
 import { SessionWatcher } from '../src/services/session-watcher';
 import { clearRaceCalendars } from '../src/utils/season';
@@ -86,6 +86,22 @@ for (const mode of ['quota', 'offline'] as const) {
     assert.ok(performance.now() - startedAt < 900, 'no waiting on a broken Redis');
   });
 }
+
+test('when Redis is away at startup requests are cached in memory, and it is used as soon as it is back', async () => {
+  redis.mode = 'offline';
+  await connectRedis();
+  assert.equal(cache.isConnected(), false);
+  const fetcher = mock.fn(async () => 'fresh');
+  assert.equal((await cache.swr('f1:page', fetcher, swrOptions)).data, 'fresh');
+  assert.equal((await cache.swr('f1:page', fetcher, swrOptions)).status, 'HIT');
+  assert.equal(fetcher.mock.callCount(), 1);
+
+  redis.mode = 'ok';
+  redis.seed('f1:stored', 'from redis', 3600);
+  advance(MINUTE + 1);
+  assert.equal(await cache.get('f1:stored'), 'from redis');
+  assert.equal(cache.isConnected(), true);
+});
 
 test('a failing Redis is reported as disconnected, left alone, and retried after a minute', async () => {
   redis.mode = 'quota';

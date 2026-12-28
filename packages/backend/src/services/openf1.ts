@@ -22,7 +22,7 @@ import type {
   OpenF1TeamRadio,
 } from '../types/openf1-types';
 import { cache } from './cache';
-import { fallbackForVisitors, guardWrite, inFlightKey, isBackground } from './background';
+import { allParts, fallbackForVisitors, guardWrite, inFlightKey, isBackground } from './background';
 import { getRaceSchedule, getRaceResult } from './jolpica';
 import { correlateRaceHighlights } from './race-highlights';
 import {
@@ -626,6 +626,20 @@ export async function canRaceDataGrow(
   return isRecentRace(season, round).catch(() => true);
 }
 
+/**
+ * Whether OpenF1 has both laps and radio of a race. Asks for two small lists instead of loading megabytes to find out.
+ */
+export async function hasLapsAndRadio(season: string, round: string): Promise<boolean> {
+  const session = await resolveSessionKey(season, round, 'Race');
+  if (!session) return false;
+  const params = { session_key: session.sessionKey };
+  const [laps, radio] = await allParts([
+    openF1Fetch<OpenF1Lap>('/laps', { ...params, lap_number: 1 }),
+    openF1Fetch<OpenF1TeamRadio>('/team_radio', params),
+  ]);
+  return laps.length > 0 && radio.length > 0;
+}
+
 function getResults(race: RaceResult | Race | null): RaceResultEntry[] | undefined {
   return race && 'Results' in race && race.Results?.length ? race.Results : undefined;
 }
@@ -732,7 +746,7 @@ export async function getRaceSessionData(
       rawPits,
       rawRadio,
       jolpicaResult,
-    ] = await Promise.all([
+    ] = await allParts([
       orElse(getOpenF1Drivers(sessionKey).then(requireDrivers), []),
       orElse(getOpenF1Stints(sessionKey), []),
       orElse(getOpenF1RaceControlEvents(sessionKey), []),
@@ -831,7 +845,7 @@ export async function getRaceHighlights(
     if (!results) return { highlights: [], isComplete: false };
 
     const params = { session_key: session.sessionKey };
-    const [openF1Drivers, raceControl, laps, pits, radio] = await Promise.all([
+    const [openF1Drivers, raceControl, laps, pits, radio] = await allParts([
       openF1Fetch<OpenF1Driver>('/drivers', params).then(requireDrivers),
       openF1Fetch<OpenF1RaceControl>('/race_control', params),
       openF1Fetch<OpenF1Lap>('/laps', params),

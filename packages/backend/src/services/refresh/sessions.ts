@@ -1,6 +1,18 @@
 import type { F1Session, Race } from '../../types/f1';
+import type { RaceResult } from '../jolpica';
 
 export type ResultSession = 'qualifying' | 'sprint' | 'race';
+
+/** Where Jolpica has the results of a session. */
+export const SESSION_RESULTS = {
+  qualifying: { path: 'qualifying', field: 'QualifyingResults' },
+  sprint: { path: 'sprint', field: 'SprintResults' },
+  race: { path: 'results', field: 'Results' },
+} as const satisfies Record<ResultSession, { path: string; field: keyof RaceResult }>;
+export const RESULT_SESSIONS = Object.keys(SESSION_RESULTS) as ResultSession[];
+
+export const sessionKey = (season: string, round: string, session: ResultSession) => `${season}:${round}:${session}`;
+export const detailsKey = (season: string, round: string) => `${season}:${round}`;
 
 export interface EndedSession {
   round: string;
@@ -27,6 +39,11 @@ function endOf(session: ResultSession, { date, time }: F1Session): number | null
   // Without a start time only the day is known, so wait until it is over.
   const endedAt = time ? Date.parse(`${date}T${time}`) + DURATION[session] : Date.parse(`${date}T00:00:00Z`) + DAY;
   return Number.isNaN(endedAt) ? null : endedAt;
+}
+
+/** Returns null for a race without a readable date. */
+export function raceEndedAt(race: Race): number | null {
+  return endOf('race', race);
 }
 
 /** Sessions with results that ended at most seven days ago, oldest first. */

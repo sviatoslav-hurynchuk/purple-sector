@@ -4,6 +4,7 @@ import type {
   Constructor,
   QualifyingResultEntry,
 } from '../../types/f1';
+import { allParts } from '../background';
 import { cache } from '../cache';
 import { registerRaceCalendar } from '../../utils/season';
 import {
@@ -106,7 +107,7 @@ export async function getRaceResult(
 
       // 2. Fetch results, sprint, and qualifying in parallel. Sessions that were not held are empty lists,
       //    so an error is a real failure and must not be stored as a race without that session.
-      const [resultsRes, sprintRes, qualyRes] = await Promise.all([
+      const [resultsRes, sprintRes, qualyRes] = await allParts([
         jolpicaFetch<JolpicaRaceResultsResponse>(`/${s}/${r}/results`),
         jolpicaFetch<JolpicaResponse<'RaceTable', { season: string; round?: string; Races: RaceResult[] }>>(`/${s}/${r}/sprint`),
         jolpicaFetch<JolpicaResponse<'RaceTable', { season: string; round?: string; Races: { QualifyingResults?: QualifyingResultEntry[] }[] }>>(`/${s}/${r}/qualifying`),

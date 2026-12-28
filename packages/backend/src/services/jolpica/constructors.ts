@@ -6,7 +6,7 @@ import type {
   ConstructorDriverHistory,
 } from '../../types/f1';
 import { cache } from '../cache';
-import { guardWrite, inFlightKey, isBackground } from '../background';
+import { allParts, guardWrite, inFlightKey, isBackground } from '../background';
 import { earlierCopy, getOfficialF1TeamDetails } from '../f1-official';
 import { CACHE_TTL } from '../../constants/cache';
 import { DEFAULT_URLS } from '../../constants/urls';
@@ -925,7 +925,7 @@ export async function getConstructorProfile(constructorId: string): Promise<Cons
       };
 
       // Lean requests via throttled queue + official F1 scraper
-      const [constructorRes, driversRes, seasonsRes, racesRes, p1Res, p2Res, p3Res, newDetails] = await Promise.all([
+      const [constructorRes, driversRes, seasonsRes, racesRes, p1Res, p2Res, p3Res, newDetails] = await allParts([
         jolpicaFetch<JolpicaConstructorsResponse>(`/constructors/${id}.json`).catch(nullIfFallback),
         jolpicaFetch<JolpicaDriversResponse>(`/constructors/${id}/drivers.json?limit=100`).catch(nullIfFallback),
         jolpicaFetch<JolpicaSeasonsResponse>(`/constructors/${id}/seasons.json?limit=100`).catch(nullIfFallback),

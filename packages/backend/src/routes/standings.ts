@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express';
-import { cache, type SwrOptions } from '../services/cache';
+import { fallbackForVisitors } from '../services/background';
+import { cache, type SwrOptions, type SwrResult } from '../services/cache';
 import type { DriverStanding, ConstructorStanding } from '../types/f1';
 import {
   getDriverStandings,
@@ -34,7 +35,7 @@ export interface EnrichedConstructorStandingsResponse {
 type EnrichedStandings = EnrichedDriverStandingsResponse | EnrichedConstructorStandingsResponse;
 
 /** The title is checked only for the latest standings. Null there means the check failed. */
-function isTitleUnknown({ round, standings, championship }: EnrichedStandings): boolean {
+export function isTitleUnknown({ round, standings, championship }: EnrichedStandings): boolean {
   return !round && standings.length > 0 && championship === null;
 }
 
@@ -68,7 +69,7 @@ export async function getEnrichedDriverStandings(
   const standings = await getDriverStandings(season, round);
   let championshipStatus: ChampionshipClinchStatus | null = null;
   if (!round && standings.length > 0) {
-    championshipStatus = await getDriverChampionshipStatus(season).catch(() => null);
+    championshipStatus = await getDriverChampionshipStatus(season).catch(fallbackForVisitors(null));
     if (championshipStatus?.isClinched && championshipStatus.championId) {
       const leader = standings.find((s) => s.Driver.driverId === championshipStatus?.championId);
       if (leader) {
@@ -89,7 +90,7 @@ export async function getEnrichedConstructorStandings(
   const standings = await getConstructorStandings(season, round);
   let championshipStatus: ChampionshipClinchStatus | null = null;
   if (!round && standings.length > 0) {
-    championshipStatus = await getConstructorChampionshipStatus(season).catch(() => null);
+    championshipStatus = await getConstructorChampionshipStatus(season).catch(fallbackForVisitors(null));
     if (championshipStatus?.isClinched && championshipStatus.championId) {
       const leader = standings.find((s) => s.Constructor.constructorId === championshipStatus?.championId);
       if (leader) {
@@ -98,6 +99,30 @@ export async function getEnrichedConstructorStandings(
     }
   }
   return { season, round, standings, championship: championshipStatus };
+}
+
+/** Loads through the copies that the route serves. */
+export function readDriverStandings(
+  season: string,
+  round?: string
+): Promise<SwrResult<EnrichedDriverStandingsResponse>> {
+  return cache.swr(
+    `f1:swr:standings:drivers:${season}:${round ?? 'latest'}`,
+    () => getEnrichedDriverStandings(season, round),
+    standingsCacheOptions(season)
+  );
+}
+
+/** Loads through the copies that the route serves. */
+export function readConstructorStandings(
+  season: string,
+  round?: string
+): Promise<SwrResult<EnrichedConstructorStandingsResponse>> {
+  return cache.swr(
+    `f1:swr:standings:constructors:${season}:${round ?? 'latest'}`,
+    () => getEnrichedConstructorStandings(season, round),
+    standingsCacheOptions(season)
+  );
 }
 
 /**
@@ -115,13 +140,7 @@ router.get('/drivers', async (req: Request, res: Response) => {
       return;
     }
 
-    const swrKey = `f1:swr:standings:drivers:${season}:${roundResult.value ?? 'latest'}`;
-
-    const result = await cache.swr<EnrichedDriverStandingsResponse>(
-      swrKey,
-      () => getEnrichedDriverStandings(season, roundResult.value),
-      standingsCacheOptions(season)
-    );
+    const result = await readDriverStandings(season, roundResult.value);
 
     if (isStrict(req) && isTitleUnknown(result.data)) {
       sendIncomplete(res);
@@ -152,13 +171,7 @@ router.get('/constructors', async (req: Request, res: Response) => {
       return;
     }
 
-    const swrKey = `f1:swr:standings:constructors:${season}:${roundResult.value ?? 'latest'}`;
-
-    const result = await cache.swr<EnrichedConstructorStandingsResponse>(
-      swrKey,
-      () => getEnrichedConstructorStandings(season, roundResult.value),
-      standingsCacheOptions(season)
-    );
+    const result = await readConstructorStandings(season, roundResult.value);
 
     if (isStrict(req) && isTitleUnknown(result.data)) {
       sendIncomplete(res);

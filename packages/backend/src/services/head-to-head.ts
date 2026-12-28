@@ -7,6 +7,7 @@ import type {
   Race,
   QualifyingResultEntry,
 } from '../types/f1';
+import { allParts, freshSince } from './background';
 import {
   getRaceSchedule,
   jolpicaFetch,
@@ -104,7 +105,8 @@ export async function getSeasonHeadToHead(
       // Past seasons are immutable -> 24h cache
       if (s !== getCurrentSeason()) return TTL.H2H;
       // Active season: dynamic TTL based on race weekend
-      return isRaceWeekend() ? 60 : 15 * 60;
+      // What a refresh stored has to last until the pages are rebuilt, and the refresh renews it after changes
+      return isRaceWeekend() && freshSince() === undefined ? 60 : 15 * 60;
     },
     async () => {
       // 1. Fetch race schedule for round metadata (raceName, Circuit, date)
@@ -130,7 +132,7 @@ export async function getSeasonHeadToHead(
             jolpicaFetch<JolpicaResultsResponse>(`/${s}/results?limit=100&offset=${offset}`)
           );
         }
-        const pages = await Promise.all(pagePromises);
+        const pages = await allParts(pagePromises);
         for (const p of pages) {
           if (p.MRData.RaceTable.Races) {
             allResultRaces.push(...p.MRData.RaceTable.Races);
@@ -165,7 +167,7 @@ export async function getSeasonHeadToHead(
             jolpicaFetch<JolpicaQualyResponse>(`/${s}/qualifying?limit=100&offset=${offset}`)
           );
         }
-        const pages = await Promise.all(pagePromises);
+        const pages = await allParts(pagePromises);
         for (const p of pages) {
           if (p.MRData.RaceTable.Races) {
             allQualyRaces.push(...p.MRData.RaceTable.Races);

@@ -2,12 +2,39 @@ import { createHash } from 'node:crypto';
 import { CACHE_TTL } from '../../constants/cache';
 import { cache } from '../cache';
 
+export interface DetailsState {
+  laps: boolean;
+  pitStops: boolean;
+  openF1: boolean;
+  checkedAt: number;
+  /** Hash of the race results that the laps were built from. */
+  lapsResults?: string;
+  /** Failed attempts in a row. */
+  failures?: number;
+  /** Set from the second failure on, because a single one is often short. */
+  failedAt?: number;
+}
+
+/** Profiles are named `driver:${id}` or `team:${id}`. */
+export interface ProfilesState {
+  standings: string;
+  done: string[];
+  isComplete?: boolean;
+  /** Could not be loaded, the longest waiting first. */
+  failed?: string[];
+  /** Set when only failed ones are left. */
+  retryAt?: number;
+}
+
+/** Wait before something that failed is loaded again, because each attempt can cost many requests. */
+export const RETRY_MS = 3_600_000;
+
 /** What the refresh has already seen and done. Kept in the cache so that a restart loses nothing. */
 export interface RefreshState {
   standings?: string; // hash
   sessions: Record<string, { hash?: string; checkedAt: number }>; // key `${season}:${round}:${session}`
-  details: Record<string, { laps: boolean; pitStops: boolean; openF1: boolean; checkedAt: number }>; // `${season}:${round}`
-  profiles?: { standings: string; done: string[] };
+  details: Record<string, DetailsState>; // key `${season}:${round}`
+  profiles?: ProfilesState;
   dailyAt?: number;
   warming?: { version: string; next: number };
 }

@@ -1,5 +1,5 @@
 import type { Race } from '../../types/f1';
-import { fallbackForVisitors } from '../background';
+import { allParts, fallbackForVisitors } from '../background';
 import { cachedFetch, TTL, getCurrentSeason, isRaceWeekend, jolpicaFetch, type JolpicaResponse } from './client';
 import { getRaceSchedule } from './races';
 import { getDriverStandings, getConstructorStandings } from './standings';
@@ -174,7 +174,7 @@ export async function getDriverChampionshipStatus(
     cacheKey,
     resolveChampionshipTtl,
     async () => {
-    const [standings, schedule] = await Promise.all([
+    const [standings, schedule] = await allParts([
       getDriverStandings(s),
       getRaceSchedule(s),
     ]);
@@ -347,7 +347,7 @@ export async function getConstructorChampionshipStatus(
     cacheKey,
     resolveChampionshipTtl,
     async () => {
-    const [standings, schedule] = await Promise.all([
+    const [standings, schedule] = await allParts([
       getConstructorStandings(s),
       getRaceSchedule(s),
     ]);

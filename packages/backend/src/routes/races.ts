@@ -14,6 +14,62 @@ import { setCacheHeaders } from '../utils/http';
 
 const router: Router = Router();
 
+// ── Loaders, shared by the routes and the refresh after new results ──────────
+
+function nextRaceSoftTtl(): number {
+  return isRaceWeekend() ? CACHE_TTL.TWENTY_SECONDS : CACHE_TTL.ONE_MINUTE;
+}
+
+export function readNextRace() {
+  return cache.swr(
+    'f1:swr:races:next',
+    async () => {
+      const race = await getNextRace();
+      if (!race) return null;
+      return enrichRaceWithScheduleOverrides(race);
+    },
+    { softTtlSeconds: nextRaceSoftTtl(), hardTtlSeconds: CACHE_TTL.TWELVE_HOURS, retireOnNull: true }
+  );
+}
+
+function scheduleSoftTtl(season: string): number {
+  return season === getCurrentSeason() ? CACHE_TTL.SIX_HOURS : CACHE_TTL.ONE_DAY;
+}
+
+export function readSchedule(season: string) {
+  return cache.swr(`f1:swr:races:schedule:${season}`, () => getRaceSchedule(season), {
+    softTtlSeconds: scheduleSoftTtl(season),
+    hardTtlSeconds: season === getCurrentSeason() ? CACHE_TTL.ONE_DAY : CACHE_TTL.ONE_WEEK,
+  });
+}
+
+export function readRace(season: string, round: string) {
+  return cache.swr(
+    `f1:swr:races:round:${season}:${round}`,
+    async () => {
+      const race = await getRaceResult(season, round);
+      if (!race) return null;
+      const hasResults = 'Results' in race && Array.isArray(race.Results) && race.Results.length > 0;
+      return hasResults ? race : await enrichRaceWithScheduleOverrides(race);
+    },
+    { softTtlSeconds: CACHE_TTL.TWO_MINUTES, hardTtlSeconds: CACHE_TTL.ONE_DAY }
+  );
+}
+
+export function readPitStops(season: string, round: string) {
+  return cache.swr(`f1:swr:races:pitstops:${season}:${round}`, () => getRacePitStops(season, round), {
+    softTtlSeconds: CACHE_TTL.FIVE_MINUTES,
+    hardTtlSeconds: CACHE_TTL.ONE_DAY,
+  });
+}
+
+export function readLaps(season: string, round: string) {
+  return cache.swr(`f1:swr:races:laps:${season}:${round}`, () => getRaceLaps(season, round), {
+    softTtlSeconds: CACHE_TTL.FIVE_MINUTES,
+    hardTtlSeconds: CACHE_TTL.ONE_WEEK,
+  });
+}
+
 /**
  * GET /api/races/next
  * Returns the next upcoming race.
@@ -36,19 +92,7 @@ router.get('/next', async (req: Request, res: Response) => {
       return;
     }
 
-    const swrKey = 'f1:swr:races:next';
-    const softTtl = isRaceWeekend() ? CACHE_TTL.TWENTY_SECONDS : CACHE_TTL.ONE_MINUTE;
-    const hardTtl = CACHE_TTL.TWELVE_HOURS;
-
-    const result = await cache.swr(
-      swrKey,
-      async () => {
-        const race = await getNextRace();
-        if (!race) return null;
-        return enrichRaceWithScheduleOverrides(race);
-      },
-      { softTtlSeconds: softTtl, hardTtlSeconds: hardTtl, retireOnNull: true }
-    );
+    const result = await readNextRace();
 
     if (!result.data) {
       res.status(404).json({ error: 'No upcoming races found' });
@@ -56,7 +100,7 @@ router.get('/next', async (req: Request, res: Response) => {
     }
 
     res.setHeader('X-Cache-Status', result.status);
-    setCacheHeaders(res, softTtl);
+    setCacheHeaders(res, nextRaceSoftTtl());
     res.json(result.data);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unknown error';
@@ -72,19 +116,10 @@ router.get('/:season', async (req: Request, res: Response) => {
   try {
     const { season } = req.params;
     const resolvedSeason = resolveCurrentSeason(season);
-    const isCurrent = resolvedSeason === getCurrentSeason();
-    const softTtl = isCurrent ? CACHE_TTL.SIX_HOURS : CACHE_TTL.ONE_DAY;
-    const hardTtl = isCurrent ? CACHE_TTL.ONE_DAY : CACHE_TTL.ONE_WEEK;
-    const swrKey = `f1:swr:races:schedule:${resolvedSeason}`;
-
-    const result = await cache.swr(
-      swrKey,
-      () => getRaceSchedule(resolvedSeason),
-      { softTtlSeconds: softTtl, hardTtlSeconds: hardTtl }
-    );
+    const result = await readSchedule(resolvedSeason);
 
     res.setHeader('X-Cache-Status', result.status);
-    setCacheHeaders(res, softTtl);
+    setCacheHeaders(res, scheduleSoftTtl(resolvedSeason));
     res.json({ season, races: result.data });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unknown error';
@@ -114,17 +149,7 @@ router.get('/:season/:round', async (req: Request, res: Response) => {
       return;
     }
 
-    const swrKey = `f1:swr:races:round:${resolvedSeason}:${round}`;
-    const result = await cache.swr(
-      swrKey,
-      async () => {
-        const race = await getRaceResult(resolvedSeason, round);
-        if (!race) return null;
-        const hasResults = 'Results' in race && Array.isArray(race.Results) && race.Results.length > 0;
-        return hasResults ? race : await enrichRaceWithScheduleOverrides(race);
-      },
-      { softTtlSeconds: CACHE_TTL.TWO_MINUTES, hardTtlSeconds: CACHE_TTL.ONE_DAY }
-    );
+    const result = await readRace(resolvedSeason, round);
 
     if (!result.data) {
       res.status(404).json({ error: `Race not found: season ${season}, round ${round}` });
@@ -157,13 +182,7 @@ router.get('/:season/:round/pitstops', async (req: Request, res: Response) => {
   try {
     const { season, round } = req.params;
     const resolvedSeason = resolveCurrentSeason(season);
-    const swrKey = `f1:swr:races:pitstops:${resolvedSeason}:${round}`;
-
-    const result = await cache.swr(
-      swrKey,
-      () => getRacePitStops(resolvedSeason, round),
-      { softTtlSeconds: CACHE_TTL.FIVE_MINUTES, hardTtlSeconds: CACHE_TTL.ONE_DAY }
-    );
+    const result = await readPitStops(resolvedSeason, round);
 
     if (!result.data) {
       res.status(404).json({
@@ -192,13 +211,7 @@ router.get('/:season/:round/laps', async (req: Request, res: Response) => {
   try {
     const { season, round } = req.params;
     const resolvedSeason = resolveCurrentSeason(season);
-    const swrKey = `f1:swr:races:laps:${resolvedSeason}:${round}`;
-
-    const result = await cache.swr(
-      swrKey,
-      () => getRaceLaps(resolvedSeason, round),
-      { softTtlSeconds: CACHE_TTL.FIVE_MINUTES, hardTtlSeconds: CACHE_TTL.ONE_WEEK }
-    );
+    const result = await readLaps(resolvedSeason, round);
 
     if (!result.data) {
       res.status(404).json({

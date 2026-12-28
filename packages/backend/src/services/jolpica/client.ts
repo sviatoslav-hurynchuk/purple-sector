@@ -1,6 +1,7 @@
 import { cache } from '../cache';
 import {
   BackgroundPausedError,
+  allParts,
   backgroundRefusal,
   guardWrite,
   inFlightKey,
@@ -190,11 +191,11 @@ function processJolpicaQueue(): void {
   }, delay);
 }
 
-export async function jolpicaFetch<T>(path: string, timeoutMs = 10000): Promise<T> {
+export async function jolpicaFetch<T>(path: string, timeoutMs = 10000, retries = 3): Promise<T> {
   const [pathnameRaw, query] = path.split('?', 2);
   const pathname = pathnameRaw.endsWith('.json') ? pathnameRaw.slice(0, -5) : pathnameRaw;
   const url = `${BASE_URL}${pathname}.json${query ? `?${query}` : ''}`;
-  const res = await enqueueJolpicaRequest(url, { headers: { 'User-Agent': JOLPICA_USER_AGENT } }, 3, timeoutMs);
+  const res = await enqueueJolpicaRequest(url, { headers: { 'User-Agent': JOLPICA_USER_AGENT } }, retries, timeoutMs);
 
   if (!res.ok) {
     throw new Error(`Jolpica API error: ${res.status} — ${url}`);
@@ -217,11 +218,17 @@ export async function mapConcurrent<T, R>(
   async function worker() {
     while (index < items.length) {
       const i = index++;
-      results[i] = await fn(items[i]);
+      try {
+        results[i] = await fn(items[i]);
+      } catch (err) {
+        // The result is lost, so the remaining items would only use up the budget
+        if (isBackground()) index = items.length;
+        throw err;
+      }
     }
   }
   const workers = Array.from({ length: Math.min(concurrency, items.length) }, () => worker());
-  await Promise.all(workers);
+  await allParts(workers);
   return results;
 }
 

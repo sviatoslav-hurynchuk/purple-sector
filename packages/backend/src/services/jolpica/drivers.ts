@@ -8,7 +8,7 @@ import { earlierCopy, getOfficialF1DriverStats, invalidateOfficialDriverCache } 
 import { CACHE_TTL } from '../../constants/cache';
 import { DEFAULT_URLS } from '../../constants/urls';
 import { cache } from '../cache';
-import { isBackground } from '../background';
+import { allParts, isBackground } from '../background';
 import { getDriverStandings } from './standings';
 import { getDriverChampionshipStatus } from './championship';
 import {
@@ -47,7 +47,7 @@ async function fetchCareerCounts(driverId: string): Promise<CareerCounts> {
     if (Number.isNaN(total)) throw new Error(`Jolpica sent no total for ${driverId}/${path}`);
     return total;
   };
-  const [seconds, thirds, poles, totalRaces] = await Promise.all([
+  const [seconds, thirds, poles, totalRaces] = await allParts([
     count('results/2'),
     count('results/3'),
     count('grid/1/results'),
@@ -171,7 +171,7 @@ export async function getDriverProfile(driverId: string): Promise<DriverProfile 
       };
 
       // Fetch driver bio and seasons from Jolpica
-      const [driverRes, seasonsRes] = await Promise.all([
+      const [driverRes, seasonsRes] = await allParts([
         jolpicaFetch<JolpicaDriversResponse>(`/drivers/${id}`).catch(nullIfFallback),
         jolpicaFetch<
           JolpicaResponse<'SeasonTable', { driverId: string; Seasons: Array<{ season: string }> }>
@@ -254,7 +254,7 @@ export async function getDriverProfile(driverId: string): Promise<DriverProfile 
 
       // Fetch live standings and championship clinch status for the current season (Single Source of Truth)
       const racesNow = hasFallback || seasons.includes(currentSeason);
-      const [liveStandings, clinchStatus] = await Promise.all([
+      const [liveStandings, clinchStatus] = await allParts([
         getDriverStandings(currentSeason).catch((err: unknown) => {
           if (racesNow) markIncomplete(err);
           return [];

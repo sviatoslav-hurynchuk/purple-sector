@@ -63,6 +63,17 @@ export function fallbackForVisitors<T>(fallback: T): (err: unknown) => T {
   };
 }
 
+/**
+ * Promise.all for parts of one value. Visitors get the first error at once. Background work waits for the other
+ * parts first, so that nothing of a failed run is still loading or writing when the next one starts.
+ */
+export async function allParts<T extends readonly unknown[] | []>(
+  parts: T
+): Promise<{ -readonly [P in keyof T]: Awaited<T[P]> }> {
+  if (isBackground()) await Promise.allSettled(parts);
+  return Promise.all(parts);
+}
+
 let freshWrites = 0;
 /** Number of the last fresh write of each key. Holds only keys that fresh runs renew, so it stays small. */
 const lastFreshWrite = new Map<string, number>();
@@ -104,6 +115,7 @@ export function guardWrite(key: string): (write: () => Promise<void>) => Promise
 // ── Budget ───────────────────────────────────────────────────────────────────
 
 let spentAt: number[] = [];
+let requestCount = 0;
 let pausedUntil = 0;
 
 /** The reason why background work may send nothing at the moment, if there is one. */
@@ -124,6 +136,17 @@ export function spendBackgroundRequest(): void {
   const refusal = backgroundRefusal();
   if (refusal) throw refusal;
   spentAt.push(Date.now());
+  requestCount++;
+}
+
+/** Requests that background work may still send, for work that has to leave some to more urgent work. */
+export function backgroundRequestsLeft(): number {
+  return backgroundRefusal() ? 0 : BACKGROUND_REQUESTS_PER_HOUR - spentAt.length;
+}
+
+/** Jolpica requests sent by background work since the start of the process, retries included. */
+export function backgroundRequestCount(): number {
+  return requestCount;
 }
 
 /** Stops background work for 5 minutes, or longer if Jolpica asks for it. */
