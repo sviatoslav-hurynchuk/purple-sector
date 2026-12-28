@@ -1,9 +1,9 @@
 import { Router, Request, Response } from 'express';
-import { getSeasonDrivers, getDriverProfile } from '../services/jolpica';
+import { getSeasonDrivers, getDriverProfile, normalizeDriverId, currentProfiles } from '../services/jolpica';
 import { CACHE_TTL, F1_HISTORICAL_BOUNDS } from '../constants';
 import { getCurrentSeason, resolveCurrentSeason, getMaxSupportedSeason, isRaceWeekend } from '../utils/season';
-import { setCacheHeaders } from '../utils/http';
-import { isValidSeason } from '../utils/validation';
+import { setCacheHeaders, isStrict, sendIncomplete } from '../utils/http';
+import { isValidSeason, isValidId } from '../utils/validation';
 
 const router: Router = Router();
 
@@ -40,13 +40,33 @@ router.get('/', async (req: Request, res: Response) => {
 });
 
 /**
+ * GET /api/drivers/:driverId/current
+ * Tells whether the profile belongs to the current season.
+ */
+router.get('/:driverId/current', async (req: Request, res: Response) => {
+  try {
+    const { driverId } = req.params;
+    if (!isValidId(driverId)) {
+      res.status(400).json({ error: 'Invalid driverId parameter. Must be an alphanumeric identifier.' });
+      return;
+    }
+
+    const { drivers } = await currentProfiles();
+    res.json({ isCurrent: drivers.includes(normalizeDriverId(driverId)) });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unknown error';
+    res.status(500).json({ error: message });
+  }
+});
+
+/**
  * GET /api/drivers/:driverId
  * Returns full driver profile including info, career stats, and season standings history.
  */
 router.get('/:driverId', async (req: Request, res: Response) => {
   try {
     const { driverId } = req.params;
-    if (!driverId || !/^[a-z0-9_-]{1,64}$/i.test(driverId.trim())) {
+    if (!isValidId(driverId)) {
       res.status(400).json({ error: 'Invalid driverId parameter. Must be an alphanumeric identifier.' });
       return;
     }
@@ -55,6 +75,11 @@ router.get('/:driverId', async (req: Request, res: Response) => {
 
     if (!profile) {
       res.status(404).json({ error: `Driver not found: ${driverId}` });
+      return;
+    }
+
+    if (profile.isIncomplete && isStrict(req)) {
+      sendIncomplete(res);
       return;
     }
 

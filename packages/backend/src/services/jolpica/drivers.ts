@@ -120,7 +120,7 @@ export async function getSeasonDrivers(season?: string | number): Promise<Driver
   });
 }
 
-export async function getDriverProfile(driverId: string): Promise<DriverProfile | null> {
+export function normalizeDriverId(driverId: string): string {
   const rawId = driverId.trim().toLowerCase();
   // Map aliases to official Jolpica driverId
   const idMap: Record<string, string> = {
@@ -133,7 +133,12 @@ export async function getDriverProfile(driverId: string): Promise<DriverProfile 
     verstappen: 'max_verstappen',
     'lewis-hamilton': 'hamilton',
   };
-  const id = idMap[rawId] ?? rawId;
+  return idMap[rawId] ?? rawId;
+}
+
+export async function getDriverProfile(driverId: string): Promise<DriverProfile | null> {
+  const rawId = driverId.trim().toLowerCase();
+  const id = normalizeDriverId(rawId);
   const cacheKey = `f1:driver:profile:v4:${id}`;
 
   return cachedFetch<DriverProfile | null>(
@@ -142,9 +147,6 @@ export async function getDriverProfile(driverId: string): Promise<DriverProfile 
       if (!profile) return TTL.NEGATIVE_CACHE;
       if (profile.isIncomplete) return CACHE_TTL.ONE_MINUTE;
       if (profile.seasonHistory.length === 0 || profile.careerStats.totalRaces === 0) return 60;
-      if (profile.expectedSeasonsCount && profile.seasonHistory.length < profile.expectedSeasonsCount) {
-        return 60;
-      }
       // Adaptive TTL: Active grid drivers update frequently on race weekend
       const isActive = lookupDriverRegistry(id) !== undefined || lookupDriverRegistry(rawId) !== undefined;
       if (isActive) {
@@ -213,10 +215,7 @@ export async function getDriverProfile(driverId: string): Promise<DriverProfile 
             const isCurrent = seasonYear === currentSeason;
             return cachedFetch<DriverSeasonStanding | null>(
               `f1:driver:${id}:standing:${seasonYear}`,
-              (standing) => {
-                if (!standing) return 60; // Do not permanently cache null
-                return isCurrent ? 3600 : TTL.FINISHED_SEASON;
-              },
+              isCurrent ? 3600 : TTL.FINISHED_SEASON,
               async () => {
                 const res = await jolpicaFetch<JolpicaStandingsResponse>(
                   `/${seasonYear}/drivers/${id}/driverStandings.json`
@@ -236,7 +235,8 @@ export async function getDriverProfile(driverId: string): Promise<DriverProfile 
                   })),
                 };
               },
-              60
+              // No standing is an answer too. In the current season one can still appear.
+              isCurrent ? 60 : CACHE_TTL.ONE_DAY
             ).catch(nullIfFallback); // Outside cachedFetch, so a failure is not stored as a missing season
           }
         );

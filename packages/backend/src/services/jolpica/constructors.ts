@@ -7,6 +7,7 @@ import type {
 } from '../../types/f1';
 import { cache } from '../cache';
 import { getOfficialF1TeamDetails } from '../f1-official';
+import { CACHE_TTL } from '../../constants/cache';
 import { DEFAULT_URLS } from '../../constants/urls';
 import {
   TTL,
@@ -849,7 +850,7 @@ export async function getSeasonConstructors(season?: string | number): Promise<C
 
 const inFlightConstructorProfiles = new Map<string, Promise<ConstructorProfile | null>>();
 
-export async function getConstructorProfile(constructorId: string): Promise<ConstructorProfile | null> {
+export function normalizeConstructorId(constructorId: string): string {
   const rawId = constructorId.trim().toLowerCase();
   const idMap: Record<string, string> = {
     redbull: 'red_bull',
@@ -878,7 +879,12 @@ export async function getConstructorProfile(constructorId: string): Promise<Cons
     'bmw-sauber': 'bmw_sauber',
     bmwsauber: 'bmw_sauber',
   };
-  const id = idMap[rawId] ?? rawId;
+  return idMap[rawId] ?? rawId;
+}
+
+export async function getConstructorProfile(constructorId: string): Promise<ConstructorProfile | null> {
+  const rawId = constructorId.trim().toLowerCase();
+  const id = normalizeConstructorId(rawId);
   const cacheKey = `f1:constructor:profile:${id}`;
 
   const registryEntry = lookupConstructorRegistry(id) ?? lookupConstructorRegistry(rawId);
@@ -906,15 +912,23 @@ export async function getConstructorProfile(constructorId: string): Promise<Cons
 
   const promise = (async () => {
     try {
+      // A registry team has fallback data. For any other a failed request would pass for a missing team.
+      let isIncomplete = false;
+      const nullIfFallback = (err: unknown): null => {
+        if (!registryEntry) throw err;
+        isIncomplete = true;
+        return null;
+      };
+
       // Lean requests via throttled queue + official F1 scraper
       const [constructorRes, driversRes, seasonsRes, racesRes, p1Res, p2Res, p3Res, officialDetails] = await Promise.all([
-        jolpicaFetch<JolpicaConstructorsResponse>(`/constructors/${id}.json`).catch(() => null),
-        jolpicaFetch<JolpicaDriversResponse>(`/constructors/${id}/drivers.json?limit=100`).catch(() => null),
-        jolpicaFetch<JolpicaSeasonsResponse>(`/constructors/${id}/seasons.json?limit=100`).catch(() => null),
-        jolpicaFetch<JolpicaRaceResultsResponse>(`/constructors/${id}/races.json?limit=1`).catch(() => null),
-        jolpicaFetch<JolpicaRaceResultsResponse>(`/constructors/${id}/results/1.json?limit=1`).catch(() => null),
-        jolpicaFetch<JolpicaRaceResultsResponse>(`/constructors/${id}/results/2.json?limit=1`).catch(() => null),
-        jolpicaFetch<JolpicaRaceResultsResponse>(`/constructors/${id}/results/3.json?limit=1`).catch(() => null),
+        jolpicaFetch<JolpicaConstructorsResponse>(`/constructors/${id}.json`).catch(nullIfFallback),
+        jolpicaFetch<JolpicaDriversResponse>(`/constructors/${id}/drivers.json?limit=100`).catch(nullIfFallback),
+        jolpicaFetch<JolpicaSeasonsResponse>(`/constructors/${id}/seasons.json?limit=100`).catch(nullIfFallback),
+        jolpicaFetch<JolpicaRaceResultsResponse>(`/constructors/${id}/races.json?limit=1`).catch(nullIfFallback),
+        jolpicaFetch<JolpicaRaceResultsResponse>(`/constructors/${id}/results/1.json?limit=1`).catch(nullIfFallback),
+        jolpicaFetch<JolpicaRaceResultsResponse>(`/constructors/${id}/results/2.json?limit=1`).catch(nullIfFallback),
+        jolpicaFetch<JolpicaRaceResultsResponse>(`/constructors/${id}/results/3.json?limit=1`).catch(nullIfFallback),
         getOfficialF1TeamDetails(id).catch(() => null),
       ]);
 
@@ -1036,9 +1050,10 @@ export async function getConstructorProfile(constructorId: string): Promise<Cons
         historicalDrivers,
         seasonsCount,
         officialDetails,
+        isIncomplete,
       };
 
-      await cache.set(cacheKey, result, TTL.CONSTRUCTOR_PROFILE);
+      await cache.set(cacheKey, result, isIncomplete ? CACHE_TTL.ONE_MINUTE : TTL.CONSTRUCTOR_PROFILE);
       return result;
     } finally {
       inFlightConstructorProfiles.delete(cacheKey);

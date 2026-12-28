@@ -10,7 +10,7 @@ import {
 } from '../services/jolpica';
 import { CACHE_TTL } from '../constants';
 import { getCurrentSeason, resolveCurrentSeason, isRaceWeekend } from '../utils/season';
-import { setCacheHeaders } from '../utils/http';
+import { setCacheHeaders, isStrict, sendIncomplete } from '../utils/http';
 import { parseRound } from '../utils/validation';
 
 const router: Router = Router();
@@ -123,6 +123,11 @@ router.get('/drivers', async (req: Request, res: Response) => {
       standingsCacheOptions(season)
     );
 
+    if (isStrict(req) && isTitleUnknown(result.data)) {
+      sendIncomplete(res);
+      return;
+    }
+
     res.setHeader('X-Cache-Status', result.status);
     setCacheHeaders(res, standingsSoftTtl(season, result.data));
     res.json(result.data);
@@ -154,6 +159,11 @@ router.get('/constructors', async (req: Request, res: Response) => {
       () => getEnrichedConstructorStandings(season, roundResult.value),
       standingsCacheOptions(season)
     );
+
+    if (isStrict(req) && isTitleUnknown(result.data)) {
+      sendIncomplete(res);
+      return;
+    }
 
     res.setHeader('X-Cache-Status', result.status);
     setCacheHeaders(res, standingsSoftTtl(season, result.data));

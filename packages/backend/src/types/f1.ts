@@ -259,6 +259,8 @@ export interface ConstructorProfile {
   historicalDrivers: ConstructorDriverHistory[];
   seasonsCount: number;
   officialDetails?: OfficialTeamDetails | null;
+  /** True when a Jolpica request failed, so parts of the profile may be missing */
+  isIncomplete?: boolean;
 }
 
 export interface OfficialTeamDetails {

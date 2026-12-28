@@ -30,3 +30,8 @@ export function parseRound(raw: unknown): { isValid: boolean; value?: string } {
   }
   return { isValid: true, value: trimmed };
 }
+
+/** Validates a driver or constructor id taken from the address. */
+export function isValidId(id: string | undefined): id is string {
+  return !!id && /^[a-z0-9_-]{1,64}$/i.test(id.trim());
+}

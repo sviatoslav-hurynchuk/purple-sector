@@ -1,9 +1,9 @@
 import { Router, Request, Response } from 'express';
-import { getSeasonConstructors, getConstructorProfile } from '../services/jolpica';
+import { getSeasonConstructors, getConstructorProfile, normalizeConstructorId, currentProfiles } from '../services/jolpica';
 import { CACHE_TTL, F1_HISTORICAL_BOUNDS } from '../constants';
 import { getCurrentSeason, resolveCurrentSeason, getMaxSupportedSeason, isRaceWeekend } from '../utils/season';
-import { setCacheHeaders } from '../utils/http';
-import { isValidSeason } from '../utils/validation';
+import { setCacheHeaders, isStrict, sendIncomplete } from '../utils/http';
+import { isValidSeason, isValidId } from '../utils/validation';
 
 const router: Router = Router();
 
@@ -40,13 +40,33 @@ router.get('/', async (req: Request, res: Response) => {
 });
 
 /**
+ * GET /api/constructors/:constructorId/current
+ * Tells whether the profile belongs to the current season.
+ */
+router.get('/:constructorId/current', async (req: Request, res: Response) => {
+  try {
+    const { constructorId } = req.params;
+    if (!isValidId(constructorId)) {
+      res.status(400).json({ error: 'Invalid constructorId parameter. Must be an alphanumeric identifier.' });
+      return;
+    }
+
+    const { teams } = await currentProfiles();
+    res.json({ isCurrent: teams.includes(normalizeConstructorId(constructorId)) });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unknown error';
+    res.status(500).json({ error: message });
+  }
+});
+
+/**
  * GET /api/constructors/:constructorId
  * Returns full constructor profile including statistics, current lineup, and all-time driver roster.
  */
 router.get('/:constructorId', async (req: Request, res: Response) => {
   try {
     const { constructorId } = req.params;
-    if (!constructorId || !/^[a-z0-9_-]{1,64}$/i.test(constructorId.trim())) {
+    if (!isValidId(constructorId)) {
       res.status(400).json({ error: 'Invalid constructorId parameter. Must be an alphanumeric identifier.' });
       return;
     }
@@ -58,7 +78,12 @@ router.get('/:constructorId', async (req: Request, res: Response) => {
       return;
     }
 
-    setCacheHeaders(res, CACHE_TTL.FIVE_MINUTES);
+    if (profile.isIncomplete && isStrict(req)) {
+      sendIncomplete(res);
+      return;
+    }
+
+    setCacheHeaders(res, profile.isIncomplete ? CACHE_TTL.ONE_MINUTE : CACHE_TTL.FIVE_MINUTES);
     res.json(profile);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unknown error';
