@@ -4,10 +4,9 @@ import type {
   DriverSeasonStanding,
   DriverCareerStats,
 } from '../../types/f1';
-import { earlierCopy, getOfficialF1DriverStats, invalidateOfficialDriverCache } from '../f1-official';
+import { earlierCopy, getOfficialF1DriverStats } from '../f1-official';
 import { CACHE_TTL } from '../../constants/cache';
 import { DEFAULT_URLS } from '../../constants/urls';
-import { cache } from '../cache';
 import { allParts, isBackground } from '../background';
 import { getDriverStandings } from './standings';
 import { getDriverChampionshipStatus } from './championship';
@@ -404,24 +403,4 @@ export async function getDriverProfile(driverId: string): Promise<DriverProfile 
       };
     }
   );
-}
-
-/**
- * Invalidates cached driver profile and official scraped stats for a given driver.
- */
-export async function invalidateDriverProfileCache(driverId: string): Promise<void> {
-  const rawId = driverId.trim().toLowerCase();
-  await Promise.allSettled([
-    cache.del(`f1:driver:profile:v4:${rawId}`),
-    invalidateOfficialDriverCache(rawId),
-  ]);
-}
-
-/**
- * Invalidates all active 2026 grid drivers' cached profiles and official scraped stats.
- * Used for post-race cache warming and event-driven refresh.
- */
-export async function invalidateActiveDriverProfilesCache(): Promise<void> {
-  const driverIds = Object.keys(DRIVER_2026_REGISTRY);
-  await Promise.allSettled(driverIds.map((did) => invalidateDriverProfileCache(did)));
 }

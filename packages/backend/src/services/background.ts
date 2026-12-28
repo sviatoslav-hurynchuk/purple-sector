@@ -56,10 +56,11 @@ export function allowOlderValues<T>(read: () => Promise<T>): Promise<T> {
 
 /**
  * Key for maps of running requests. A visitor must not wait for a background request, which can be refused,
- * and a fresh read must not take the answer of a request that began before it.
+ * and a fresh read must not take the answer of a request that began before it. Work without a reserve must not wait
+ * for a request that its reserve refuses.
  */
 export function inFlightKey(key: string): string {
-  return isBackground() ? `background:${freshSince() ?? ''}:${key}` : key;
+  return isBackground() ? `background:${freshSince() ?? ''}:${backgroundReserve()}:${key}` : key;
 }
 
 /**

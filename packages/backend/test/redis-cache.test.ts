@@ -1,7 +1,9 @@
 import { test, beforeEach, afterEach, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { cache, connectRedis } from '../src/services/cache';
-import { cacheRefresher } from '../src/services/cache-refresher';
+import { readNextRace } from '../src/routes/races';
+import { runRefresh } from '../src/services/refresh';
+import type { RefreshState } from '../src/services/refresh/state';
 import { SessionWatcher } from '../src/services/session-watcher';
 import { clearRaceCalendars } from '../src/utils/season';
 import type { OpenF1Session } from '../src/types/openf1-types';
@@ -9,6 +11,7 @@ import { FakeUpstash } from './fake-upstash';
 import { stubFetch } from './helpers';
 
 const MINUTE = 60_000;
+const DAY = 24 * 60 * MINUTE;
 const swrOptions = { softTtlSeconds: 600, hardTtlSeconds: 3600 };
 let redis: FakeUpstash;
 let upstream: (url: string) => unknown;
@@ -141,35 +144,58 @@ const jolpica = (url: string) => {
     },
   };
 };
-const refreshOnce = async () => {
-  await (cacheRefresher as unknown as { refreshHotKeys(): Promise<void> }).refreshHotKeys();
+// Before the test with an outage, whose repeated requests can outlive it
+test('a day of 144 refresh runs without news costs at most three Redis commands a run', async () => {
+  const startedAt = Date.now();
+  const raceOn = (time: number) => ({ ...grandPrix, date: new Date(time).toISOString().slice(0, 10), FirstPractice: undefined });
+  const races = [raceOn(startedAt - 10 * DAY), raceOn(startedAt + 10 * DAY)];
+  const requests: string[] = [];
+  upstream = (url) => {
+    requests.push(url);
+    return url.startsWith('https://site.test') ? { version: 'v1' } : { MRData: { RaceTable: { Races: races } } };
+  };
+  const state: RefreshState = {
+    standings: 'known',
+    sessions: {},
+    details: {},
+    profiles: { standings: 'known', done: [], isComplete: true },
+    dailyAt: startedAt,
+    warming: { version: 'v1', next: 0, isComplete: true },
+  };
+  redis.seed('f1:refresh:state:v1', state, 30 * 24 * 3600);
+  process.env['REFRESH_SECRET'] = 'secret';
+  process.env['FRONTEND_URL'] = 'https://site.test';
+  try {
+    for (let run = 0; run < 144; run++) {
+      await runRefresh();
+      advance(10 * MINUTE);
+    }
+  } finally {
+    delete process.env['REFRESH_SECRET'];
+    delete process.env['FRONTEND_URL'];
+  }
+  // Every run got as far as the version of the site, and nothing but the schedule was loaded
+  assert.equal(requests.filter((url) => url === 'https://site.test/api/refresh').length, 144);
+  assert.equal(new Set(requests).size, 2, requests.join('\n'));
+  assert.ok(redis.commands.length <= 3 * 144, `${redis.commands.length} commands`);
+});
+
+const openNextRace = async () => {
+  await readNextRace();
   await settle();
 };
 
-test('the refresher keeps serving the known next race while Jolpica is down', async () => {
+test('the known next race is still served while Jolpica is down', async () => {
   upstream = jolpica;
-  await refreshOnce();
+  await openNextRace();
   upstream = () => {
     throw new TypeError('jolpica down');
   };
   advance(2 * MINUTE);
-  await refreshOnce();
+  await openNextRace();
 
   const { data } = await cache.swr<{ round: string } | null>('f1:swr:races:next', async () => null, swrOptions);
   assert.equal(data?.round, '23');
-});
-
-test('a race weekend of background refreshing stays under 10,000 Redis commands a day', async () => {
-  upstream = jolpica;
-  await refreshOnce();
-  redis.commands.length = 0;
-  const hours = 0.5;
-  for (let run = 0; run < hours * 30; run++) {
-    advance(2 * MINUTE);
-    await refreshOnce();
-  }
-  const perDay = (redis.commands.length / hours) * 24;
-  assert.ok(perDay < 10_000, `${perDay} commands a day`);
 });
 
 test('re-checking a finished session every minute reads its snapshot from Redis 12 times an hour', async () => {

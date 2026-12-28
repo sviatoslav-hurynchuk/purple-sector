@@ -36,6 +36,7 @@ f1-data-demo/
 │   │   │   │   └── index.ts            # Constants export barrel
 │   │   │   ├── utils/                  # Shared backend utilities
 │   │   │   │   ├── http.ts             # Standardized Cache-Control headers
+│   │   │   │   ├── secret.ts           # Constant-time check of a shared secret
 │   │   │   │   ├── season.ts           # Season resolution & race weekend helpers
 │   │   │   │   ├── validation.ts       # Season & round validation
 │   │   │   │   └── index.ts            # Utilities export barrel
@@ -49,9 +50,11 @@ f1-data-demo/
 │   │   │   │   ├── live.ts             # SSE stream, live timing tower, car telemetry & 2D positions
 │   │   │   │   ├── openf1.ts           # OpenF1 sessions, stints, weather, race control
 │   │   │   │   ├── races.ts            # Race schedule, results, pit stops, lap data, next race
+│   │   │   │   ├── refresh.ts          # Protected address that starts the refresh after new results
 │   │   │   │   ├── reliability.ts      # Season reliability, attrition heatmap matrix & constructor history
 │   │   │   │   └── standings.ts        # Driver & constructor standings with clinch status
 │   │   │   ├── services/
+│   │   │   │   ├── background.ts       # Hourly request budget of background work, kept apart from visitors
 │   │   │   │   ├── cache.ts            # Cache service (Upstash Redis + in-memory fallback)
 │   │   │   │   ├── f1-official.ts      # Official F1 scraper (liveries, photos, stats) with adaptive TTL
 │   │   │   │   ├── head-to-head.ts     # Teammate battle calculation engine
@@ -59,16 +62,18 @@ f1-data-demo/
 │   │   │   │   │   ├── championship.ts # Mathematical clinch detector & FIA Art. 7.2 countback tiebreaker
 │   │   │   │   │   ├── client.ts       # HTTP client with negative caching & request deduplication
 │   │   │   │   │   ├── constructors.ts # Team roster, details & multi-season results
+│   │   │   │   │   ├── current.ts      # Drivers and teams of the current season
 │   │   │   │   │   ├── drivers.ts      # Driver profiles, standings synchronization & career records
 │   │   │   │   │   ├── races.ts        # Race calendar, session schedules & classifications
 │   │   │   │   │   ├── standings.ts    # Driver & constructor standings queries
 │   │   │   │   │   ├── timing.ts       # Pit stops & lap time metrics
-│   │   │   │   │   ├── warming.ts      # Cache pre-warming & event-driven cache invalidation
+│   │   │   │   │   ├── warming.ts      # Loads the core data when the backend starts
 │   │   │   │   │   └── index.ts        # Domain export barrel
 │   │   │   │   ├── live-polling.ts     # OpenF1 live polling engine with event emitters
 │   │   │   │   ├── live-telemetry.ts   # High-frequency car telemetry & position aggregators
 │   │   │   │   ├── openf1.ts           # OpenF1 REST client with rate limiting & caching
 │   │   │   │   ├── openf1-mapper.ts    # OpenF1 to domain entity normalizers
+│   │   │   │   ├── refresh/            # Looks for new results, renews cached data and stored pages in stages
 │   │   │   │   ├── reliability.ts      # Reliability analytics engine, DNF categorization & multi-season aggregation
 │   │   │   │   └── session-watcher.ts  # Automatic live session detection & state recovery
 │   │   │   └── types/
@@ -185,10 +190,12 @@ cp packages/backend/.env.example packages/backend/.env
 |---|---|---|---|
 | `PORT` | No | `3001` | Backend HTTP port |
 | `NODE_ENV` | No | `development` | Runtime environment (`development` / `production`) |
-| `ALLOWED_ORIGINS` | No | `http://localhost:3000` | Comma-separated exact CORS allowed origins (e.g. `http://localhost:3000,https://purple-sector-sviatoslav.vercel.app`) |
+| `ALLOWED_ORIGINS` | No | `http://localhost:3000` | Comma-separated exact CORS allowed origins (e.g. `http://localhost:3000,https://purple-sector-54.vercel.app`) |
 | `UPSTASH_REDIS_REST_URL` | No | — | Upstash Redis REST endpoint. Falls back to in-memory `Map` cache if empty. |
 | `UPSTASH_REDIS_REST_TOKEN` | No | — | Upstash Redis auth token. Falls back to in-memory `Map` cache if empty. |
 | `ADMIN_CACHE_KEY` | **Yes (for admin)** | — | Secret token for admin cache management endpoints (`x-admin-token` or `Authorization: Bearer`). |
+| `REFRESH_SECRET` | No | — | Secret of `POST /api/admin/refresh`, also sent to the site to renew its pages. The refresh stays off until it is set ([setup](#refresh-after-new-results)). |
+| `FRONTEND_URL` | No | — | Address of the site whose pages the refresh renews, e.g. `https://purple-sector-54.vercel.app`. Also allowed as a CORS origin. |
 | `OPENF1_BASE_URL` | No | `https://api.openf1.org/v1` | Base URL for OpenF1 API |
 | `JOLPICA_BASE_URL` | No | `https://api.jolpi.ca/ergast/f1` | Base URL for Jolpica F1 API |
 
@@ -228,7 +235,7 @@ pnpm --filter backend test   # Backend tests
 |---|---|---|---|
 | `GET` | `/api/races/next` | Next upcoming Grand Prix with session schedule | 20s (race weekend) / 60s (midweek) |
 | `GET` | `/api/races/:season` | Full race schedule for a season (1950–present) | 6h (current) / 24h (past) |
-| `GET` | `/api/races/:season/:round` | Grand Prix results, sprint results, qualifying classification | 24h (completed) / 60s (upcoming) |
+| `GET` | `/api/races/:season/:round` | Grand Prix results, sprint results, qualifying classification | 24h (completed) / 60s (upcoming, race weekend) / 5m (upcoming, midweek) |
 | `GET` | `/api/races/:season/:round/pitstops` | Pit stop chronology, tyre stop counts, and durations (2012+) | 24h (immutable) |
 | `GET` | `/api/races/:season/:round/laps` | Full lap-by-lap timing data, positions, and fastest laps (1996+) | 24h (immutable) |
 
@@ -244,9 +251,13 @@ pnpm --filter backend test   # Backend tests
 | Method | Path | Description | Cache TTL |
 |---|---|---|---|
 | `GET` | `/api/drivers?season=YYYY` | Roster of active drivers for a given season | 5m (race weekend) / 1h (midweek) / 24h (past) |
-| `GET` | `/api/drivers/:driverId` | Full driver profile, career statistics, live standings reconciliation, and multi-season finish history | 30m (race weekend) / 12h (midweek) / 30d (retired) |
+| `GET` | `/api/drivers/:driverId` | Full driver profile, career statistics, live standings reconciliation, and multi-season finish history | 15m (race weekend) / 6h (midweek) / 24h (retired) |
+| `GET` | `/api/drivers/:driverId/current` | `{ "isCurrent": true }` if the driver belongs to the current season | 60s (race weekend) / 5m (midweek) |
 | `GET` | `/api/constructors?season=YYYY` | Constructors entered for a given season | 5m (race weekend) / 1h (midweek) / 24h (past) |
 | `GET` | `/api/constructors/:constructorId` | Team profile, historical lineup, career stats, championships | 5m |
+| `GET` | `/api/constructors/:constructorId/current` | `{ "isCurrent": true }` if the team belongs to the current season | 60s (race weekend) / 5m (midweek) |
+
+Add `?strict=1` to a driver profile, a team profile, the standings or `/api/openf1/race/:season/:round` to get `503` with `no-store` instead of incomplete data. Without it the incomplete data is sent with status `200` and kept for one minute.
 
 ### Teammate Head-to-Head
 
@@ -274,7 +285,7 @@ pnpm --filter backend test   # Backend tests
 | `GET` | `/api/live/telemetry/:driverNumber` | High-frequency telemetry (speed, RPM, gear, throttle, brake, DRS) | 1s live / 24h historical |
 | `GET` | `/api/live/telemetry/compare/:d1/:d2` | Side-by-side telemetry trace comparison for two drivers | 1s live / 24h historical |
 | `GET` | `/api/live/map/positions` | High-frequency 2D coordinate positions for track map tracking | 1s |
-| `GET` | `/api/openf1/race/:season/:round` | Complete OpenF1 session dataset (tyre stints, weather, race control) | 24h |
+| `GET` | `/api/openf1/race/:season/:round` | Complete OpenF1 session dataset (tyre stints, weather, race control) | 24h / 5m (while more data is expected) |
 | `GET` | `/api/openf1/race/:season/:round/highlights` | Team radio highlights only, without the full telemetry. `503` while more data is expected, `404` before 2023 | 24h |
 | `GET` | `/api/openf1/sessions/:year` | All recorded OpenF1 sessions for a calendar year (2023+) | 6h (current) / 24h (past) |
 | `GET` | `/api/openf1/stints/:sessionKey` | Detailed tyre stint breakdown by driver | 24h |
@@ -289,16 +300,22 @@ pnpm --filter backend test   # Backend tests
 
 ### Admin Endpoints (token-protected)
 
-All admin endpoints require `x-admin-token` or `Authorization: Bearer <token>` matching `ADMIN_CACHE_KEY`.
+All endpoints in this table require `x-admin-token` or `Authorization: Bearer <token>` matching `ADMIN_CACHE_KEY`.
 
 | Method | Path | Description |
 |---|---|---|
 | `DELETE` | `/api/admin/cache` | Flush all cached keys matching `f1:*` |
 | `DELETE` | `/api/admin/cache?key=f1:next-race` | Invalidate a specific cache key |
 | `DELETE` | `/api/admin/cache?pattern=f1:schedule:*` | Invalidate keys matching a glob pattern |
-| `POST` | `/api/admin/cache/warm` | Trigger background cache pre-warming for core endpoints |
+| `POST` | `/api/admin/cache/warm` | Load the next race, the schedule and both standings into the cache in the background |
 | `POST` | `/api/live/start` | Force-start the live polling engine for a session |
 | `POST` | `/api/live/stop` | Stop the live polling engine |
+
+The refresh has a secret of its own and does not accept `ADMIN_CACHE_KEY`:
+
+| Method | Path | Description |
+|---|---|---|
+| `POST` | `/api/admin/refresh` | Start the [refresh after new results](#refresh-after-new-results). Requires the header `x-refresh-secret` matching `REFRESH_SECRET`. Answers `202` at once and works in the background, or `401` |
 
 ---
 
@@ -347,7 +364,7 @@ The platform provides comprehensive calendar export and subscription capabilitie
 
 ## Caching Architecture & Resiliency
 
-The platform employs an enterprise-grade multi-tier caching architecture engineered to completely eliminate cold-start latency (0ms latency for end users), respect upstream rate limits (OpenF1's 3 req/sec limit and Jolpica Ergast bounds), and prevent cache stampedes under high concurrency.
+The platform employs an enterprise-grade multi-tier caching architecture engineered to answer from the cache whenever possible, respect upstream rate limits (OpenF1's 3 req/sec limit and Jolpica Ergast bounds), and prevent cache stampedes under high concurrency.
 
 ### Layer 1: Stale-While-Revalidate (SWR) & Thundering Herd Shield (Backend)
 
@@ -359,27 +376,40 @@ The backend implements an asynchronous **Stale-While-Revalidate (SWR)** caching 
 - **In-Process Layer & Redis Failover**: Small values are also kept in process memory for up to 5 minutes, so repeated reads do not spend Redis commands or bandwidth. If Redis fails or runs out of quota, the backend serves from memory and retries Redis after a minute.
 - **Singleflight Promise Coalescing**: Concurrent requests for the exact same uncached key share a single in-flight Promise (`Map<string, Promise<unknown>>`), preventing cache stampedes when keys expire.
 - **Distributed Mutex Lock (`acquireLock`)**: Background revalidation executes under an atomic Redis lock (`SET f1:lock:revalidate:<key> 1 NX EX <ttl>`). Only one worker refreshes upstream, preventing duplicate upstream fetches across backend instances.
-- **Zero Cold-Start Latency**: First-time dashboard and modal loads avoid upstream network roundtrips entirely when warm.
+- **Light Start**: When the backend starts, it loads only the next race, the season schedule and both standings. Everything else is loaded on demand, so the first request for it waits for the upstream APIs.
 - **Upstream Rate Limit Shield**: Guarantees OpenF1's strict 3 req/sec threshold is never breached even under spikes of 500+ concurrent users.
 - **Jolpica Pause After a 429**: The backend sends nothing to Jolpica for the time given in `Retry-After`. Pauses up to 5 seconds are waited out; during a longer one requests fail at once instead of spending more of the hourly limit.
 - **Diagnostic Response Headers**:
   - `X-Cache-Status: HIT`: Returned directly from fresh cache (<3ms).
   - `X-Cache-Status: STALE`: Stale data returned immediately (<3ms); background revalidation triggered.
   - `X-Cache-Status: MISS`: Data was absent or hard expired; synchronously fetched under singleflight protection.
-- **Autonomous Background Cache Refresher (`CacheRefresherService`)**:
-  - Autonomous background timer service continuously keeping hot routes fresh.
-  - Dynamically switches interval: **120s** during race weekends, **180s** otherwise. Race weekends come from the season calendar, not from the day of the week.
-  - Proactively refreshes `/next`, championship standings, and the season schedule. Full race telemetry is cached on demand only, and live session state stays in process memory, to stay within the Upstash free tier.
-  - Graceful lifecycle integration with `SIGTERM` and `SIGINT`.
+- **No Constant Refreshing**: The backend has no refresh timer of its own. Stale data is renewed when somebody asks for it, and new results are picked up by the [refresh](#refresh-after-new-results). Live session state stays in process memory, to stay within the Upstash free tier.
 - **Negative Caching**: Non-existent lookups are cached for 5 minutes (`NEGATIVE_CACHE`), preventing brute-force parameter spamming from exhausting upstream rate limits.
 - **Adaptive Scraper TTLs**:
   - Race weekend active drivers: 30 minutes.
   - Midweek active drivers: 12 hours.
   - Retired/historical drivers: 30 days.
-- **Incomplete Driver Profiles**: If the season list, standings or title check of a current driver fails to load, the profile is still shown but kept for one minute only, by the backend and in `Cache-Control`.
-- **Event-Driven Post-Race Invalidation**: Completing a Grand Prix triggers automatic cache invalidation for affected driver and constructor profile keys, ensuring instant statistical freshness without manual intervention.
+- **Incomplete Profiles**: If a part of the profile of a current driver or team fails to load, the profile is still shown but kept for one minute only, by the backend and in `Cache-Control`.
 - **Single Source of Truth Profile Reconciliation**: Dynamic driver profiles actively query live season standings to guarantee 100% synchronization between dashboard standings, race results, and career biography totals.
 - **Fail-Fast Error Propagation**: Critical multi-season operations reject immediately upon season fetch failures rather than returning partial histories that downstream HTTP and Next.js caches might retain.
+
+### Refresh After New Results
+
+A cron service calls `POST /api/admin/refresh` every 10 minutes. One run ([`services/refresh`](packages/backend/src/services/refresh/index.ts)):
+
+1. **Looks for changes.** Results and standings are requested only after a qualifying, sprint or race: on every run for 12 hours, then once a day for a week. Between races a run asks Jolpica for nothing but the schedule, when its copy has expired.
+2. **Renews in stages.** First the core data (next race, results, standings, head-to-head, reliability), then the laps, pit stops and radio of the race, then the profiles. Each stage loads the new data into the cache, tells the site which pages are outdated and opens them. Old data stays available until the new data is complete. The core stage also runs once a day without a change.
+3. **Opens the main pages after a deploy of the site**, because a deploy drops all stored pages.
+
+Its state is kept in Redis, so a restart loses nothing, and a failed stage is tried again by a later run. Background work sends at most 200 Jolpica requests an hour and stops after a `429`. The checks of a day without news cost about 300 Redis commands.
+
+**Setup.** The refresh stays off until all of this is done:
+
+1. Create a secret, for example with `openssl rand -hex 32`, and set it as `REFRESH_SECRET` in the backend and in the frontend.
+2. Set `FRONTEND_URL` in the backend to the address of the site. It joins the CORS origins, so check that `ALLOWED_ORIGINS` still names every other origin in use.
+3. Create a cron job: `POST https://<backend>/api/admin/refresh` every 10 minutes with the header `x-refresh-secret: <secret>`. Never put the secret into the address.
+
+The site needs its own `/api/refresh` route. While it does not answer there, a run changes nothing.
 
 ### Layer 2: Next.js Fetch & ISR Cache (Frontend)
 
@@ -414,18 +444,16 @@ f1:standings:constructors:{season}:{round}
 f1:championship:drivers:{season}
 f1:championship:constructors:{season}
 f1:drivers:{season}
-f1:driver:{driverId}
 f1:driver:profile:v4:{driverId}
 f1:constructors:{season}
-f1:constructor:{constructorId}
-f1:h2h:{season}
-f1:h2h:{season}:{constructorId}
-f1:h2h:{season}:{driver1}:{driver2}
+f1:constructor:profile:{constructorId}
+f1:h2h:season:{season}:v1
 f1:reliability:season:{season}:v2
 f1:reliability:history:v3:{constructorId}:{season}
 f1:openf1:sessions:{year}
 f1:openf1:session_data:v15:{season}:{round}
 f1:openf1:highlights:v1:{season}:{round}
+f1:refresh:state:v1
 ```
 
 ---
@@ -477,7 +505,7 @@ The user interface follows the monolithic cockpit design system established on t
 The platform is deployed and running in a production cloud environment:
 
 - **Frontend Deployment ([Vercel](https://vercel.com))**:
-  - Deployed at [`purple-sector-sviatoslav.vercel.app`](https://purple-sector-sviatoslav.vercel.app).
+  - Deployed at [`purple-sector-54.vercel.app`](https://purple-sector-54.vercel.app).
   - Next.js Turbopack production builds with global edge distribution.
   - Server-side rendering (SSR) and Incremental Static Regeneration (ISR) with automated preview builds for pull requests.
 - **Backend Deployment**:

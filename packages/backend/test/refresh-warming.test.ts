@@ -289,6 +289,24 @@ test('everything a page asks for is in the cache before it is opened, without te
   assert.deepEqual(keys.writes.filter((key) => /session_data|laps|openf1:race/.test(key)), []);
 });
 
+test('background work never loads full race telemetry between races', async () => {
+  world.schedule(-10 * 24, 10 * 24);
+  world.finish('1');
+  world.setStandings('1', 25, 18);
+  world.addFinishedSeason(String(Number(world.season) - 1));
+  const keys = recordCacheKeys();
+  try {
+    // The first run renews the core data, the others the profiles and the pages of the site
+    for (let run = 0; run < 10; run++) await nextRun();
+    await quiet();
+  } finally {
+    keys.restore();
+  }
+  assert.ok((await loadState()).warming?.isComplete);
+  assert.ok(keys.reads.includes('f1:swr:races:next'), 'light keys are still renewed');
+  assert.deepEqual(keys.reads.filter((key) => /openf1:(race|session_data)|laps|pitstops/.test(key)), []);
+});
+
 test('stale copies are renewed inside the budget too', async () => {
   await betweenRaces();
   buildOpenedPages();

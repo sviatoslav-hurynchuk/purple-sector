@@ -121,6 +121,17 @@ test('current profiles', async () => {
   });
 });
 
+test('the answer about a current profile is cached as long as the standings it depends on', async () => {
+  restore = stubFetch(LIST_ROUTES);
+  await withServer(async (get) => {
+    // Loads the calendar, by which this Monday in June is not a race weekend
+    assert.equal(maxAge(await get('/standings/drivers')), '300');
+    for (const path of ['/drivers/doohan/current', '/constructors/andretti/current']) {
+      assert.equal(maxAge(await get(path)), '300', path);
+    }
+  });
+});
+
 test('current profiles answer with an error when a list fails to load', async () => {
   restore = stubFetch([[/2026\/drivers\.json/, 403], ...LIST_ROUTES]);
   await withServer(async (get) => {

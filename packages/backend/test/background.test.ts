@@ -662,6 +662,19 @@ test('refused background requests do not use up time slots', async () => {
   assert.equal(sent.length, 1);
 });
 
+for (const [name, read] of [['cachedFetch', readSchedule], ['swr', readRoute]] as const) {
+  test(`work without a reserve does not fail with a request that the reserve refuses (${name})`, async () => {
+    answer(scheduleRoute('loaded'));
+    await runInBackground(async () => {
+      for (let i = 0; i < BACKGROUND_REQUESTS_PER_HOUR - 80; i++) spendBackgroundRequest();
+    });
+    const canWait = runInBackground(read, { reserve: 80 });
+    const urgent = runInBackground(read);
+    await assert.rejects(canWait, BackgroundPausedError);
+    assert.equal(await urgent, 'loaded');
+  });
+}
+
 // ── Titles ───────────────────────────────────────────────────────────────────
 
 test('a title is not decided by finishes that failed to load', async () => {

@@ -1,7 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { getSeasonConstructors, getConstructorProfile, normalizeConstructorId, currentProfiles } from '../services/jolpica';
 import { CACHE_TTL, F1_HISTORICAL_BOUNDS } from '../constants';
-import { getCurrentSeason, resolveCurrentSeason, getMaxSupportedSeason, isRaceWeekend } from '../utils/season';
+import { getCurrentSeason, resolveCurrentSeason, getMaxSupportedSeason, getStandingsTTL, isRaceWeekend } from '../utils/season';
 import { setCacheHeaders, isStrict, sendIncomplete } from '../utils/http';
 import { isValidSeason, isValidId } from '../utils/validation';
 
@@ -52,6 +52,8 @@ router.get('/:constructorId/current', async (req: Request, res: Response) => {
     }
 
     const { teams } = await currentProfiles();
+    // The standings change most often of all the lists behind this answer
+    setCacheHeaders(res, getStandingsTTL());
     res.json({ isCurrent: teams.includes(normalizeConstructorId(constructorId)) });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unknown error';

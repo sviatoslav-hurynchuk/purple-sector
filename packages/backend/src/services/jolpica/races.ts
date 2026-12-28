@@ -5,7 +5,6 @@ import type {
   QualifyingResultEntry,
 } from '../../types/f1';
 import { allParts } from '../background';
-import { cache } from '../cache';
 import { registerRaceCalendar } from '../../utils/season';
 import {
   TTL,
@@ -141,17 +140,9 @@ export async function getRaceResult(
 
 // ── Next Race ────────────────────────────────────────────────────────────────
 
-export async function getNextRace(bypassCache = false): Promise<Race | null> {
-  const fetchNextRace = async (): Promise<Race | null> => {
+export async function getNextRace(): Promise<Race | null> {
+  return cachedFetch('f1:next-race', getNextRaceTTL(), async () => {
     const data = await jolpicaFetch<JolpicaRacesResponse>('/current/next');
     return data.MRData.RaceTable.Races[0] ?? null;
-  };
-
-  if (bypassCache) {
-    // Replace the cached race only once a new one has arrived, so an outage does not lose it
-    const race = await fetchNextRace();
-    if (race) await cache.set('f1:next-race', race, getNextRaceTTL());
-    return race;
-  }
-  return cachedFetch('f1:next-race', getNextRaceTTL(), fetchNextRace);
+  });
 }

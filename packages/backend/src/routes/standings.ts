@@ -46,8 +46,7 @@ function standingsSoftTtl(season: string, data: EnrichedStandings): number {
   return isRaceWeekend() ? CACHE_TTL.ONE_MINUTE : CACHE_TTL.FIVE_MINUTES;
 }
 
-/** Shared by the routes and the background refresher, which write the same keys. */
-export function standingsCacheOptions(season: string): SwrOptions<EnrichedStandings> {
+function standingsCacheOptions(season: string): SwrOptions<EnrichedStandings> {
   return {
     softTtlSeconds: (data) => standingsSoftTtl(season, data),
     hardTtlSeconds: (data) => {

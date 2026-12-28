@@ -57,8 +57,6 @@ export const CACHE_LOCK = {
   MISS_RETRIES: 5,
   /** Backoff sleep duration (ms) between retry attempts */
   MISS_BACKOFF_MS: 200,
-  /** Background refresher instance lock TTL in seconds */
-  REFRESHER_LOCK_TTL_SECONDS: 60,
   /** Redis ping timeout in milliseconds */
   REDIS_PING_TIMEOUT_MS: 3000,
   /** Graceful shutdown timeout in milliseconds */

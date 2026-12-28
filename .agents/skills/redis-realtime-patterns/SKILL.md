@@ -115,9 +115,5 @@ When hundreds of concurrent requests hit stale data, only **one** background wor
 - If lock is denied, the duplicate revalidation is dropped cleanly while the user still receives valid stale data.
 - Lock is released upon completion (`DEL f1:lock:revalidate:<key>`).
 
-### D. Autonomous Background Cache Refresher (`CacheRefresherService`)
-Continuously warms top-tier routes (`/next`, standings, schedule, active race) in an autonomous timer loop:
-- **Race Weekend Interval**: 35 seconds (matches dynamic session rhythm).
-- **Mid-week Interval**: 180 seconds.
-- Multi-instance deduplication via `service:cache-refresher:lock`.
-- Ensures zero cold starts for frontend users visiting the homepage or opening the race recap modal.
+### D. Refresh After New Results (`services/refresh`)
+The backend has no warming timer. A cron service calls `POST /api/admin/refresh` every 10 minutes, and data is renewed only when results have changed, plus once a day. See "Refresh After New Results" in the README.

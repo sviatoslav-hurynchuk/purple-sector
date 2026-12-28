@@ -7,6 +7,7 @@ import standingsRouter from './routes/standings';
 import driversRouter from './routes/drivers';
 import constructorsRouter from './routes/constructors';
 import adminRouter from './routes/admin';
+import refreshRouter from './routes/refresh';
 import openF1Router from './routes/openf1';
 import liveRouter from './routes/live';
 import headToHeadRouter from './routes/head-to-head';
@@ -15,7 +16,6 @@ import { errorHandler } from './middleware/errorHandler';
 import { connectRedis, cache } from './services/cache';
 import { warmCache } from './services/jolpica';
 import { startSessionWatcher } from './services/session-watcher';
-import { startCacheRefresher, stopCacheRefresher } from './services/cache-refresher';
 import { CACHE_LOCK } from './constants';
 
 dotenv.config();
@@ -25,7 +25,7 @@ const PORT = process.env.PORT ?? 3001;
 
 // ── Middleware ──────────────────────────────────────────────────────────────
 const isProduction = process.env.NODE_ENV === 'production';
-const DOCUMENTED_PRODUCTION_ORIGIN = 'https://purple-sector-sviatoslav.vercel.app';
+const DOCUMENTED_PRODUCTION_ORIGIN = 'https://purple-sector-54.vercel.app';
 
 // Parse allowed origins strictly from environment variables (ALLOWED_ORIGINS, FRONTEND_URL, NEXT_PUBLIC_APP_URL)
 const rawEnvOrigins = [
@@ -97,6 +97,7 @@ app.use('/api/openf1', openF1Router);
 app.use('/api/live', liveRouter);
 app.use('/api/head-to-head', headToHeadRouter);
 app.use('/api/reliability', reliabilityRouter);
+app.use('/api/admin', refreshRouter);
 app.use('/api/admin', adminRouter);
 
 // ── Error Handler (must be last) ─────────────────────────────────────────────
@@ -112,9 +113,6 @@ async function start(): Promise<void> {
   // Start background OpenF1 session lifecycle watcher
   startSessionWatcher();
 
-  // Start autonomous proactive background cache refresher
-  startCacheRefresher();
-
   const server = app.listen(PORT, () => {
     console.log(`-> F1 Backend running on http://localhost:${PORT}`);
   });
@@ -125,7 +123,6 @@ async function start(): Promise<void> {
     if (isShuttingDown) return;
     isShuttingDown = true;
     console.log('Shutting down backend gracefully...');
-    stopCacheRefresher();
 
     // Bounded grace period: force-close connections if audio-proxy or SSE lingers
     const forceTimer = setTimeout(() => {
