@@ -18,6 +18,7 @@ import type {
   OpenF1TeamRadio,
 } from '../types/openf1-types';
 import { cache } from './cache';
+import { fallbackForVisitors, guardWrite, inFlightKey, isBackground } from './background';
 import { getRaceSchedule, getRaceResult } from './jolpica';
 import { correlateRaceHighlights } from './race-highlights';
 import {
@@ -209,29 +210,31 @@ async function cachedFetch<T>(
 
   console.log(`[Cache MISS] ${key}`);
 
-  const existing = inFlight.get(key);
+  const flight = inFlightKey(key);
+  const existing = inFlight.get(flight);
   if (existing) {
     console.log(`[Cache] Deduplicating in-flight request for key: ${key}`);
     return existing as Promise<T>;
   }
 
+  const store = guardWrite(key);
   const promise = fetcher()
     .then(async (fresh) => {
       if (fresh !== null && fresh !== undefined) {
-        await cache.set(key, fresh, ttlSeconds);
+        await store(() => cache.set(key, fresh, ttlSeconds));
       } else {
         const sentinel: NegativeCacheSentinel = { __negativeCache: true };
-        await cache.set(key, sentinel, negativeTtl);
+        await store(() => cache.set(key, sentinel, negativeTtl));
       }
-      inFlight.delete(key);
+      inFlight.delete(flight);
       return fresh;
     })
     .catch((err: unknown) => {
-      inFlight.delete(key);
+      inFlight.delete(flight);
       throw err;
     });
 
-  inFlight.set(key, promise);
+  inFlight.set(flight, promise);
   return promise;
 }
 
@@ -266,7 +269,7 @@ export async function resolveSessionKey(
 
   return cachedFetch<ResolvedSessionMeta | null>(cacheKey, TTL.SESSIONS_PAST, async () => {
     // 1. Fetch Jolpica schedule to find target race name, date and circuit details
-    const schedule = await getRaceSchedule(year).catch(() => []);
+    const schedule = await getRaceSchedule(year).catch(fallbackForVisitors([]));
     const targetJolpicaRace = schedule.find((r) => parseInt(r.round, 10) === rNum);
 
     // 2. Fetch all OpenF1 sessions for this year
@@ -458,7 +461,7 @@ export async function buildDriverMap(sessionKey: number): Promise<Map<number, st
     const result: Record<string, string> = {};
 
     // 1. First, populate from live OpenF1 session drivers (takes precedence)
-    const openF1Drivers = await openF1Fetch<OpenF1Driver>('/drivers', { session_key: sessionKey }).catch(() => []);
+    const openF1Drivers = await openF1Fetch<OpenF1Driver>('/drivers', { session_key: sessionKey }).catch(fallbackForVisitors([]));
 
     for (const d of openF1Drivers) {
       if (d.driver_number) {
@@ -608,25 +611,28 @@ export async function getRaceSessionData(
     return cached as RaceSessionData;
   }
 
-  const existing = inFlight.get(cacheKey);
+  const flight = inFlightKey(cacheKey);
+  const existing = inFlight.get(flight);
   if (existing) {
     return existing as Promise<RaceSessionData | null>;
   }
 
+  const store = guardWrite(cacheKey);
   const promise = (async () => {
     // 1. Resolve OpenF1 session_key
     const sessionMeta = await resolveSessionKey(s, r, 'Race');
     if (!sessionMeta) {
       const sentinel: NegativeCacheSentinel = { __negativeCache: true };
-      await cache.set(cacheKey, sentinel, TTL.NEGATIVE_CACHE);
+      await store(() => cache.set(cacheKey, sentinel, TTL.NEGATIVE_CACHE));
       return null;
     }
 
     const { sessionKey, meetingKey } = sessionMeta;
 
-    // 2. Bounded Jolpica results fetch with 3.5s deadline so slow requests don't block session loading
+    // 2. Bounded Jolpica results fetch with 3.5s deadline so slow requests don't block session loading.
+    //    Nobody waits for background work, and it needs the results.
     let jolpicaTimeout: NodeJS.Timeout | undefined;
-    const boundedJolpica = Promise.race([
+    const boundedJolpica = isBackground() ? getRaceResult(s, r) : Promise.race([
       getRaceResult(s, r).catch(() => null),
       new Promise<null>((resolve) => {
         jolpicaTimeout = setTimeout(() => resolve(null), 3500);
@@ -674,7 +680,7 @@ export async function getRaceSessionData(
 
     // A finished race is stored for a day, so a missing part is an error. The parts that loaded stay cached for the retry.
     const isFinished = hasResults || Number(s) < new Date().getFullYear();
-    if (isFinished && failedParts.length > 0) throw failedParts[0];
+    if ((isFinished || isBackground()) && failedParts.length > 0) throw failedParts[0];
 
     // 3. Map all data via pure transformation mappers
     const stints: TireStint[] = mapStints(rawStints, driverMap);
@@ -712,14 +718,14 @@ export async function getRaceSessionData(
 
     // 5. Only cache long-term when results are successfully populated
     if (hasResults) {
-      await cache.set(cacheKey, sessionData, TTL.ENRICHED_RACE);
+      await store(() => cache.set(cacheKey, sessionData, TTL.ENRICHED_RACE));
     }
 
     return sessionData;
   })().finally(() => {
-    inFlight.delete(cacheKey);
+    inFlight.delete(flight);
   });
 
-  inFlight.set(cacheKey, promise);
+  inFlight.set(flight, promise);
   return promise;
 }

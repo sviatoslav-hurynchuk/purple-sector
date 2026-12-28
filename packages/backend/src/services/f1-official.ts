@@ -1,4 +1,5 @@
 import { cache } from './cache';
+import { allowOlderValues, freshSince, guardWrite } from './background';
 import { isRaceWeekend } from '../utils/season';
 import type { OfficialDriverStats } from '../types/f1';
 import { DEFAULT_URLS } from '../constants/urls';
@@ -96,6 +97,11 @@ async function fetchWithRetry(
   throw lastError ?? new Error(`Failed to fetch ${url}`);
 }
 
+/** When a fresh request fails, the numbers stored earlier are still better than none. */
+export async function earlierCopy<T>(cacheKey: string): Promise<T | null> {
+  return freshSince() === undefined ? null : allowOlderValues(() => cache.get<T>(cacheKey));
+}
+
 /**
  * Scrapes and caches live official driver statistics directly from formula1.com/en/drivers/{slug}.
  */
@@ -121,6 +127,7 @@ export async function getOfficialF1DriverStats(driverId: string, givenName?: str
   const cached = await cache.get<OfficialDriverStats>(cacheKey);
   if (cached !== null && cached !== undefined) return cached;
 
+  const store = guardWrite(cacheKey);
   try {
     const res = await fetchWithRetry(`${DEFAULT_URLS.F1_OFFICIAL_BASE}/en/drivers/${slug}`, {
       headers: {
@@ -129,7 +136,7 @@ export async function getOfficialF1DriverStats(driverId: string, givenName?: str
       },
     });
 
-    if (!res.ok) return null;
+    if (!res.ok) return earlierCopy(cacheKey);
 
     const html = await res.text();
 
@@ -141,7 +148,7 @@ export async function getOfficialF1DriverStats(driverId: string, givenName?: str
     }
 
     // Former drivers are redirected to a results page, which has none of these fields
-    if (statsMap['Grands Prix Entered'] === undefined) return null;
+    if (statsMap['Grands Prix Entered'] === undefined) return earlierCopy(cacheKey);
 
     const parseIntSafe = (val?: string) => {
       if (!val) return 0;
@@ -189,11 +196,11 @@ export async function getOfficialF1DriverStats(driverId: string, givenName?: str
     };
 
     // Cache the result in Redis with adaptive TTL
-    await cache.set(cacheKey, stats, getOfficialDriverTTL(key));
+    await store(() => cache.set(cacheKey, stats, getOfficialDriverTTL(key)));
     return stats;
   } catch (err) {
     console.warn(`[F1 Official] Failed to fetch official stats for ${slug}:`, err);
-    return null;
+    return earlierCopy(cacheKey);
   }
 }
 
@@ -232,6 +239,7 @@ export async function getOfficialF1TeamDetails(constructorId: string): Promise<i
   const cached = await cache.get<import('../types/f1').OfficialTeamDetails>(cacheKey);
   if (cached !== null && cached !== undefined) return cached;
 
+  const store = guardWrite(cacheKey);
   try {
     const res = await fetchWithRetry(`${DEFAULT_URLS.F1_OFFICIAL_BASE}/en/teams/${slug}`, {
       headers: {
@@ -240,7 +248,7 @@ export async function getOfficialF1TeamDetails(constructorId: string): Promise<i
       },
     });
 
-    if (!res.ok) return null;
+    if (!res.ok) return earlierCopy(cacheKey);
 
     const html = await res.text();
 
@@ -273,11 +281,11 @@ export async function getOfficialF1TeamDetails(constructorId: string): Promise<i
     };
 
     // Cache the result in Redis for 24h
-    await cache.set(cacheKey, details, 86400);
+    await store(() => cache.set(cacheKey, details, 86400));
     return details;
   } catch (err) {
     console.warn(`[F1 Official] Failed to fetch official team details for ${slug}:`, err);
-    return null;
+    return earlierCopy(cacheKey);
   }
 }
 

@@ -1,0 +1,136 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { CACHE_TTL, JOLPICA_LIMITS } from '../constants';
+
+/** Jolpica allows 500 an hour. The rest is left to visitors. */
+export const BACKGROUND_REQUESTS_PER_HOUR = 200;
+
+const WINDOW_MS = CACHE_TTL.ONE_HOUR * 1000;
+
+/** The work is not broken: it has to continue in a later run. */
+export class BackgroundPausedError extends Error {
+  constructor(message = 'Background work is paused.') {
+    super(message);
+    this.name = 'BackgroundPausedError';
+  }
+}
+
+interface BackgroundContext {
+  freshSince?: number;
+}
+
+const context = new AsyncLocalStorage<BackgroundContext>();
+
+/**
+ * Runs work under the background budget. With fresh, cached values older than the start of the call are not used.
+ * A nested call without fresh keeps the freshness of the outer one.
+ * Fresh runs must not overlap: of two, the older one wins, because what it stores looks newer to the write guard.
+ */
+export function runInBackground<T>(work: () => Promise<T>, options: { fresh?: boolean } = {}): Promise<T> {
+  return context.run({ freshSince: options.fresh ? Date.now() : freshSince() }, work);
+}
+
+export function freshSince(): number | undefined {
+  return context.getStore()?.freshSince;
+}
+
+export function isBackground(): boolean {
+  return context.getStore() !== undefined;
+}
+
+/** Runs a read inside a fresh context that accepts older cached values too. */
+export function allowOlderValues<T>(read: () => Promise<T>): Promise<T> {
+  return isBackground() ? context.run({}, read) : read();
+}
+
+// ── Keeping visitors and background work apart ───────────────────────────────
+
+/**
+ * Key for maps of running requests. A visitor must not wait for a background request, which can be refused,
+ * and a fresh read must not take the answer of a request that began before it.
+ */
+export function inFlightKey(key: string): string {
+  return isBackground() ? `background:${freshSince() ?? ''}:${key}` : key;
+}
+
+/**
+ * For `.catch()`: visitors get the fallback when a part fails to load. Background work fails instead,
+ * so that it never stores incomplete data.
+ */
+export function fallbackForVisitors<T>(fallback: T): (err: unknown) => T {
+  return (err) => {
+    if (isBackground()) throw err;
+    return fallback;
+  };
+}
+
+let freshWrites = 0;
+/** Number of the last fresh write of each key. Holds only keys that fresh runs renew, so it stays small. */
+const lastFreshWrite = new Map<string, number>();
+
+/** Writes that have begun and not ended, by key. */
+const pendingWrites = new Map<string, Set<Promise<void>>>();
+
+/**
+ * Call it before loading a value and store the value through the returned function. The write is skipped when
+ * a fresh run has stored the key in the meantime, because the answer loaded here can be older. A fresh write
+ * waits for the writes already on their way to Redis, which could otherwise arrive after it.
+ */
+export function guardWrite(key: string): (write: () => Promise<void>) => Promise<void> {
+  const writesAtStart = freshWrites;
+  return async (write) => {
+    if ((lastFreshWrite.get(key) ?? 0) > writesAtStart) return;
+    // No await between the check above and the registration below, or a write could slip in unseen
+    const pending = pendingWrites.get(key) ?? new Set();
+    let current: Promise<void>;
+    if (freshSince() === undefined) {
+      current = write();
+    } else {
+      lastFreshWrite.set(key, ++freshWrites);
+      current = Promise.allSettled([...pending]).then(write);
+    }
+    pendingWrites.set(key, pending.add(current));
+    try {
+      await current;
+    } finally {
+      pending.delete(current);
+      if (pending.size === 0) pendingWrites.delete(key);
+    }
+  };
+}
+
+// ── Budget ───────────────────────────────────────────────────────────────────
+
+let spentAt: number[] = [];
+let pausedUntil = 0;
+
+/** The reason why background work may send nothing at the moment, if there is one. */
+export function backgroundRefusal(): BackgroundPausedError | undefined {
+  const now = Date.now();
+  if (now < pausedUntil) {
+    return new BackgroundPausedError(`Background work is paused for ${Math.ceil((pausedUntil - now) / 1000)}s.`);
+  }
+  spentAt = spentAt.filter((time) => time > now - WINDOW_MS);
+  if (spentAt.length >= BACKGROUND_REQUESTS_PER_HOUR) {
+    return new BackgroundPausedError(`Background work has used its ${BACKGROUND_REQUESTS_PER_HOUR} requests of this hour.`);
+  }
+  return undefined;
+}
+
+/** Counts one request sent to Jolpica. Throws BackgroundPausedError when the budget is used up or background work is paused. */
+export function spendBackgroundRequest(): void {
+  const refusal = backgroundRefusal();
+  if (refusal) throw refusal;
+  spentAt.push(Date.now());
+}
+
+/** Stops background work for 5 minutes, or longer if Jolpica asks for it. */
+export function pauseBackground(seconds = 0): void {
+  const asked = seconds > 0 ? Math.min(seconds * 1000, JOLPICA_LIMITS.MAX_PAUSE_MS) : 0;
+  pausedUntil = Math.max(pausedUntil, Date.now() + Math.max(asked, CACHE_TTL.FIVE_MINUTES * 1000));
+}
+
+/** For tests. */
+export function resetBackgroundBudget(): void {
+  spentAt = [];
+  pausedUntil = 0;
+}

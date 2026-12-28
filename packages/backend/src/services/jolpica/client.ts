@@ -1,4 +1,13 @@
 import { cache } from '../cache';
+import {
+  BackgroundPausedError,
+  backgroundRefusal,
+  guardWrite,
+  inFlightKey,
+  isBackground,
+  pauseBackground,
+  spendBackgroundRequest,
+} from '../background';
 import { CACHE_TTL, JOLPICA_LIMITS, JOLPICA_USER_AGENT, DEFAULT_URLS } from '../../constants';
 export {
   getCurrentSeason,
@@ -45,11 +54,15 @@ interface JolpicaQueueItem {
   options: RequestInit;
   retries: number;
   timeoutMs: number;
+  /** Set by the caller, because a timer of any other request can send the item. */
+  background: boolean;
   resolve: (res: Response) => void;
   reject: (err: unknown) => void;
 }
 
-const JOLPICA_QUEUE: JolpicaQueueItem[] = [];
+const VISITOR_QUEUE: JolpicaQueueItem[] = [];
+/** Sent only while no visitor is waiting. */
+const BACKGROUND_QUEUE: JolpicaQueueItem[] = [];
 let activeJolpicaCount = 0;
 const MAX_JOLPICA_CONCURRENCY = JOLPICA_LIMITS.MAX_CONCURRENCY;
 const MIN_JOLPICA_INTERVAL_MS = JOLPICA_LIMITS.MIN_INTERVAL_MS;
@@ -91,25 +104,39 @@ function enqueueJolpicaRequest(
   timeoutMs = 10000
 ): Promise<Response> {
   return new Promise((resolve, reject) => {
-    if (JOLPICA_QUEUE.length >= MAX_JOLPICA_QUEUE_CAPACITY) {
+    const background = isBackground();
+    if (background && BACKGROUND_QUEUE.length >= JOLPICA_LIMITS.MAX_BACKGROUND_WAITING) {
+      reject(new BackgroundPausedError(`${BACKGROUND_QUEUE.length} background requests are already waiting for Jolpica.`));
+      return;
+    }
+    if (!background && VISITOR_QUEUE.length >= MAX_JOLPICA_QUEUE_CAPACITY) {
       reject(new Error(`Jolpica request queue is full (${MAX_JOLPICA_QUEUE_CAPACITY} items pending). Server overloaded.`));
       return;
     }
-    JOLPICA_QUEUE.push({ url, options, retries, timeoutMs, resolve, reject });
+    const queue = background ? BACKGROUND_QUEUE : VISITOR_QUEUE;
+    queue.push({ url, options, retries, timeoutMs, background, resolve, reject });
     processJolpicaQueue();
   });
 }
 
+/** Takes the next request to send. Background requests that would be refused are answered here, without a time slot. */
+function takeNextItem(): JolpicaQueueItem | undefined {
+  const visitor = VISITOR_QUEUE.shift();
+  if (visitor) return visitor;
+  const refusal = backgroundRefusal();
+  if (refusal) BACKGROUND_QUEUE.splice(0).forEach((item) => item.reject(refusal));
+  return BACKGROUND_QUEUE.shift();
+}
+
 function processJolpicaQueue(): void {
-  if (JOLPICA_QUEUE.length === 0 || activeJolpicaCount >= MAX_JOLPICA_CONCURRENCY) return;
+  if (activeJolpicaCount >= MAX_JOLPICA_CONCURRENCY) return;
+  const item = takeNextItem();
+  if (!item) return;
 
   const now = Date.now();
   const scheduledTime = Math.max(now, nextScheduledJolpicaTime);
   nextScheduledJolpicaTime = scheduledTime + MIN_JOLPICA_INTERVAL_MS;
   const delay = Math.max(0, scheduledTime - now);
-
-  const item = JOLPICA_QUEUE.shift();
-  if (!item) return;
 
   activeJolpicaCount++;
 
@@ -117,11 +144,21 @@ function processJolpicaQueue(): void {
     try {
       let lastError: unknown;
       for (let attempt = 0; attempt <= item.retries; attempt++) {
+        // First, so that background work leaves at a pause instead of holding a place in the queue
+        if (item.background) spendBackgroundRequest();
         await waitForJolpicaPause(item.url);
         try {
           const signal = AbortSignal.timeout(item.timeoutMs);
           const res = await fetch(item.url, { ...item.options, signal });
           const paused = res.status === 429 && pauseJolpica(res);
+          if (res.status === 429) {
+            pauseBackground(Number(res.headers.get('retry-after')));
+            if (item.background) {
+              await res.body?.cancel().catch(() => {});
+              item.reject(new BackgroundPausedError(`Jolpica API error: 429 — ${item.url}`));
+              return;
+            }
+          }
           if ((res.status === 429 || res.status >= 500) && attempt < item.retries) {
             await res.body?.cancel().catch(() => {});
             if (paused) continue;
@@ -233,7 +270,8 @@ export async function cachedFetch<T>(
     }
     if (validator && !validator(cached as T)) {
       console.log(`[Cache INVALID HIT] ${key} failed validation, re-fetching...`);
-      await cache.del(key).catch(() => {});
+      // Background work replaces it only when the new value is there
+      if (!isBackground()) await cache.del(key).catch(() => {});
     } else {
       console.log(`[Cache HIT] ${key}`);
       return cached as T;
@@ -242,35 +280,37 @@ export async function cachedFetch<T>(
 
   console.log(`[Cache MISS] ${key}`);
 
-  const existing = inFlight.get(key);
+  const flight = inFlightKey(key);
+  const existing = inFlight.get(flight);
   if (existing) {
     console.log(`[Cache] Deduplicating in-flight request for key: ${key}`);
     return existing as Promise<T>;
   }
 
+  const store = guardWrite(key);
   const promise = fetcher()
     .then(async (fresh) => {
       if (fresh !== null && fresh !== undefined) {
         if (validator && !validator(fresh)) {
           console.warn(`[Cache] Fresh data for ${key} failed integrity validation, skipping cache storage.`);
-          inFlight.delete(key);
+          inFlight.delete(flight);
           return fresh;
         }
 
         const computedTtl = typeof ttl === 'function' ? await ttl(fresh) : ttl;
-        await cache.set(key, fresh, computedTtl);
+        await store(() => cache.set(key, fresh, computedTtl));
       } else if (negativeTtl > 0) {
         const sentinel: NegativeCacheSentinel = { __negativeCache: true };
-        await cache.set(key, sentinel, negativeTtl);
+        await store(() => cache.set(key, sentinel, negativeTtl));
       }
-      inFlight.delete(key);
+      inFlight.delete(flight);
       return fresh;
     })
     .catch((err: unknown) => {
-      inFlight.delete(key);
+      inFlight.delete(flight);
       throw err;
     });
 
-  inFlight.set(key, promise);
+  inFlight.set(flight, promise);
   return promise;
 }

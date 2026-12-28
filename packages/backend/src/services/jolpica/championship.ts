@@ -1,4 +1,5 @@
 import type { Race } from '../../types/f1';
+import { fallbackForVisitors } from '../background';
 import { cachedFetch, TTL, getCurrentSeason, isRaceWeekend, jolpicaFetch, type JolpicaResponse } from './client';
 import { getRaceSchedule } from './races';
 import { getDriverStandings, getConstructorStandings } from './standings';
@@ -50,8 +51,8 @@ async function getDriverFinishes(season: string, driverId: string): Promise<numb
       }
     }
     return counts;
-  } catch {
-    return new Array(10).fill(0);
+  } catch (err) {
+    return fallbackForVisitors(new Array<number>(10).fill(0))(err);
   }
 }
 

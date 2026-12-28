@@ -1,5 +1,6 @@
 import { Redis } from '@upstash/redis';
-import { CACHE_LOCK, CACHE_MEMORY } from '../constants/cache';
+import { CACHE_LOCK, CACHE_MEMORY, CACHE_TTL } from '../constants/cache';
+import { freshSince, guardWrite, inFlightKey, isBackground } from './background';
 
 /**
  * Cache entry with optional Soft and Hard TTL for Stale-While-Revalidate (SWR) support.
@@ -10,6 +11,8 @@ interface CacheEntry<T = unknown> {
   ttl: number;
   softTtl?: number;
   hardTtl?: number;
+  /** Stored by a fresh run. What a visitor stores at the same time can be built from older values. */
+  fresh?: true;
 }
 
 /**
@@ -185,9 +188,10 @@ abstract class BaseCacheService implements ICacheService {
 
     // Case 3: Cache MISS (un-cached or expired past hard TTL)
     this.misses++;
-    const { result, coalesced } = await this.singleflight.do<T>(key, async () => {
-      // Coordinate across distributed instances via lock
-      const lockKey = `miss:${key}`;
+    const { result, coalesced } = await this.singleflight.do<T>(inFlightKey(key), async () => {
+      const store = guardWrite(key);
+      // Coordinate across distributed instances via lock. Visitors do not wait for the one of background work.
+      const lockKey = isBackground() ? `miss:background:${key}` : `miss:${key}`;
       const lockToken = await this.acquireLock(lockKey, CACHE_LOCK.MISS_LOCK_TTL_SECONDS);
       if (!lockToken) {
         // Another instance is fetching this key right now; wait briefly and check cache
@@ -202,13 +206,8 @@ abstract class BaseCacheService implements ICacheService {
 
       try {
         const freshData = await fetcher();
-        const canCache =
-          (options.shouldCache ? options.shouldCache(freshData) : true) &&
-          ((freshData !== null && freshData !== undefined) || options.cacheNull);
-
-        if (canCache) {
-          await this.setSwr(key, freshData, options);
-        }
+        // Only a fresh read can get here while an older entry is still stored
+        await this.storeSwr(key, freshData, options, store, freshSince() !== undefined);
         return freshData;
       } finally {
         if (lockToken) {
@@ -222,6 +221,28 @@ abstract class BaseCacheService implements ICacheService {
     }
 
     return { data: result, status: 'MISS', ageSeconds: 0 };
+  }
+
+  private async storeSwr<T>(
+    key: string,
+    data: T,
+    options: SwrOptions<T>,
+    store: ReturnType<typeof guardWrite>,
+    replacesOldEntry: boolean
+  ): Promise<void> {
+    // If authoritative null returned for next-race or retireOnNull, delete stale entry
+    if (replacesOldEntry && data === null && (options.retireOnNull || key === 'f1:swr:races:next')) {
+      await store(() => this.del(key));
+      return;
+    }
+
+    const canCache =
+      (options.shouldCache ? options.shouldCache(data) : true) &&
+      ((data !== null && data !== undefined) || options.cacheNull);
+
+    if (canCache) {
+      await store(() => this.setSwr(key, data, options));
+    }
   }
 
   /**
@@ -243,22 +264,10 @@ abstract class BaseCacheService implements ICacheService {
       this.revalidationsTriggered++;
       try {
         // Coordinate revalidation with foreground fetches using the shared Singleflight map
-        await this.singleflight.do(key, async () => {
+        await this.singleflight.do(inFlightKey(key), async () => {
+          const store = guardWrite(key);
           const freshData = await fetcher();
-
-          // If authoritative null returned for next-race or retireOnNull, delete stale entry
-          if (freshData === null && (options.retireOnNull || key === 'f1:swr:races:next')) {
-            await this.del(key);
-            return freshData;
-          }
-
-          const canCache =
-            (options.shouldCache ? options.shouldCache(freshData) : true) &&
-            ((freshData !== null && freshData !== undefined) || options.cacheNull);
-
-          if (canCache) {
-            await this.setSwr(key, freshData, options);
-          }
+          await this.storeSwr(key, freshData, options, store, true);
           return freshData;
         });
       } catch (err) {
@@ -290,11 +299,24 @@ abstract class BaseCacheService implements ICacheService {
   }
 }
 
+function createEntry<T>(data: T, ttl: number): CacheEntry<T> {
+  const entry: CacheEntry<T> = { data, cachedAt: Date.now(), ttl };
+  if (freshSince() !== undefined) entry.fresh = true;
+  return entry;
+}
+
+/** Whether a fresh read has to load the value again. Finished seasons are kept for 30 days and no longer change. */
+function isOutdated(entry: CacheEntry): boolean {
+  const since = freshSince();
+  if (since === undefined || entry.ttl >= CACHE_TTL.THIRTY_DAYS) return false;
+  return entry.cachedAt < since || !entry.fresh;
+}
+
 function createSwrEntry<T>(value: T, options: SwrOptions<T>): CacheEntry<T> {
   const { softTtlSeconds, hardTtlSeconds } = options;
   const softTtl = typeof softTtlSeconds === 'function' ? softTtlSeconds(value) : softTtlSeconds;
   const hardTtl = typeof hardTtlSeconds === 'function' ? hardTtlSeconds(value) : hardTtlSeconds;
-  return { data: value, cachedAt: Date.now(), ttl: hardTtl, softTtl, hardTtl };
+  return { ...createEntry(value, hardTtl), softTtl, hardTtl };
 }
 
 // ── In-Memory Cache ───────────────────────────────────────────────────────────
@@ -329,7 +351,8 @@ class MemoryCacheService extends BaseCacheService {
     }
 
     try {
-      return JSON.parse(item.json) as CacheEntry<T>;
+      const entry = JSON.parse(item.json) as CacheEntry<T>;
+      return isOutdated(entry) ? null : entry;
     } catch {
       this.store.delete(key);
       return null;
@@ -337,7 +360,7 @@ class MemoryCacheService extends BaseCacheService {
   }
 
   async set(key: string, value: unknown, ttlSeconds: number): Promise<void> {
-    this.putEntry(key, { data: value, cachedAt: Date.now(), ttl: ttlSeconds }, ttlSeconds);
+    this.putEntry(key, createEntry(value, ttlSeconds), ttlSeconds);
   }
 
   async setSwr<T>(key: string, value: T, options: SwrOptions<T>): Promise<void> {
@@ -481,15 +504,19 @@ class RedisCacheService extends BaseCacheService {
     return this.withRedis(
       async () => {
         const entry = await this.client.get<CacheEntry<T>>(key);
-        if (entry) this.remember(key, entry);
-        return entry ?? null;
+        if (!entry || isOutdated(entry)) return null;
+        // A newer value can have been stored while Redis was answering
+        const newer = await this.memory.getEntry<T>(key);
+        if (newer && newer.cachedAt > entry.cachedAt) return newer;
+        this.remember(key, entry);
+        return entry;
       },
       async () => null
     );
   }
 
   async set(key: string, value: unknown, ttlSeconds: number): Promise<void> {
-    await this.store(key, { data: value, cachedAt: Date.now(), ttl: ttlSeconds });
+    await this.store(key, createEntry(value, ttlSeconds));
   }
 
   async setSwr<T>(key: string, value: T, options: SwrOptions<T>): Promise<void> {
@@ -497,7 +524,8 @@ class RedisCacheService extends BaseCacheService {
   }
 
   private async store(key: string, entry: CacheEntry): Promise<void> {
-    if (entry.ttl <= CACHE_MEMORY.MEMORY_ONLY_TTL_SECONDS) {
+    // A fresh value goes to Redis even then, or the longer-lived old one there would come back after it
+    if (entry.ttl <= CACHE_MEMORY.MEMORY_ONLY_TTL_SECONDS && !entry.fresh) {
       this.memory.putEntry(key, entry, entry.ttl);
       return;
     }

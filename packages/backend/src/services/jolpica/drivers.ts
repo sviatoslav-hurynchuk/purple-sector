@@ -4,10 +4,11 @@ import type {
   DriverSeasonStanding,
   DriverCareerStats,
 } from '../../types/f1';
-import { getOfficialF1DriverStats, invalidateOfficialDriverCache } from '../f1-official';
+import { earlierCopy, getOfficialF1DriverStats, invalidateOfficialDriverCache } from '../f1-official';
 import { CACHE_TTL } from '../../constants/cache';
 import { DEFAULT_URLS } from '../../constants/urls';
 import { cache } from '../cache';
+import { isBackground } from '../background';
 import { getDriverStandings } from './standings';
 import { getDriverChampionshipStatus } from './championship';
 import {
@@ -156,11 +157,16 @@ export async function getDriverProfile(driverId: string): Promise<DriverProfile 
     },
     async () => {
       // Current drivers have fallback data. For anyone else a failed request would turn into missing titles and wins.
+      // Background work never uses it: an incomplete profile must not replace a complete one.
       const hasFallback = Boolean(lookupDriverRegistry(id) ?? lookupDriverRegistry(rawId));
       let isIncomplete = false;
+      const markIncomplete = (err: unknown): void => {
+        if (isBackground()) throw err;
+        isIncomplete = true;
+      };
       const nullIfFallback = (err: unknown): null => {
         if (!hasFallback) throw err;
-        isIncomplete = true;
+        markIncomplete(err);
         return null;
       };
 
@@ -196,7 +202,10 @@ export async function getDriverProfile(driverId: string): Promise<DriverProfile 
       const validDriver: Driver = driver;
 
       // Fetch official stats safely with givenName to prevent surname collisions
-      const officialStats = await getOfficialF1DriverStats(id, validDriver.givenName).catch(() => null);
+      const officialStats =
+        (await getOfficialF1DriverStats(id, validDriver.givenName).catch(() => null)) ??
+        (await earlierCopy<DriverProfile>(cacheKey))?.officialStats ??
+        null;
       if (officialStats?.bio?.dateOfBirth && !validDriver.dateOfBirth) {
         validDriver.dateOfBirth = officialStats.bio.dateOfBirth;
       }
@@ -246,12 +255,12 @@ export async function getDriverProfile(driverId: string): Promise<DriverProfile 
       // Fetch live standings and championship clinch status for the current season (Single Source of Truth)
       const racesNow = hasFallback || seasons.includes(currentSeason);
       const [liveStandings, clinchStatus] = await Promise.all([
-        getDriverStandings(currentSeason).catch(() => {
-          if (racesNow) isIncomplete = true;
+        getDriverStandings(currentSeason).catch((err: unknown) => {
+          if (racesNow) markIncomplete(err);
           return [];
         }),
-        getDriverChampionshipStatus(currentSeason).catch(() => {
-          if (racesNow) isIncomplete = true;
+        getDriverChampionshipStatus(currentSeason).catch((err: unknown) => {
+          if (racesNow) markIncomplete(err);
           return null;
         }),
       ]);

@@ -6,7 +6,8 @@ import type {
   ConstructorDriverHistory,
 } from '../../types/f1';
 import { cache } from '../cache';
-import { getOfficialF1TeamDetails } from '../f1-official';
+import { guardWrite, inFlightKey, isBackground } from '../background';
+import { earlierCopy, getOfficialF1TeamDetails } from '../f1-official';
 import { CACHE_TTL } from '../../constants/cache';
 import { DEFAULT_URLS } from '../../constants/urls';
 import {
@@ -905,23 +906,26 @@ export async function getConstructorProfile(constructorId: string): Promise<Cons
   }
 
   // Deduplicate concurrent in-flight requests for the same constructor
-  const inFlight = inFlightConstructorProfiles.get(cacheKey);
+  const flight = inFlightKey(cacheKey);
+  const inFlight = inFlightConstructorProfiles.get(flight);
   if (inFlight) {
     return inFlight;
   }
 
+  const store = guardWrite(cacheKey);
   const promise = (async () => {
     try {
       // A registry team has fallback data. For any other a failed request would pass for a missing team.
+      // Background work never uses it: an incomplete profile must not replace a complete one.
       let isIncomplete = false;
       const nullIfFallback = (err: unknown): null => {
-        if (!registryEntry) throw err;
+        if (!registryEntry || isBackground()) throw err;
         isIncomplete = true;
         return null;
       };
 
       // Lean requests via throttled queue + official F1 scraper
-      const [constructorRes, driversRes, seasonsRes, racesRes, p1Res, p2Res, p3Res, officialDetails] = await Promise.all([
+      const [constructorRes, driversRes, seasonsRes, racesRes, p1Res, p2Res, p3Res, newDetails] = await Promise.all([
         jolpicaFetch<JolpicaConstructorsResponse>(`/constructors/${id}.json`).catch(nullIfFallback),
         jolpicaFetch<JolpicaDriversResponse>(`/constructors/${id}/drivers.json?limit=100`).catch(nullIfFallback),
         jolpicaFetch<JolpicaSeasonsResponse>(`/constructors/${id}/seasons.json?limit=100`).catch(nullIfFallback),
@@ -931,6 +935,8 @@ export async function getConstructorProfile(constructorId: string): Promise<Cons
         jolpicaFetch<JolpicaRaceResultsResponse>(`/constructors/${id}/results/3.json?limit=1`).catch(nullIfFallback),
         getOfficialF1TeamDetails(id).catch(() => null),
       ]);
+      const officialDetails =
+        newDetails ?? (await earlierCopy<ConstructorProfile>(cacheKey))?.officialDetails ?? null;
 
       let constructorEntity: Constructor | undefined = constructorRes?.MRData.ConstructorTable.Constructors[0];
 
@@ -956,7 +962,7 @@ export async function getConstructorProfile(constructorId: string): Promise<Cons
           };
         } else {
           const sentinel: NegativeCacheSentinel = { __negativeCache: true };
-          await cache.set(cacheKey, sentinel, TTL.NEGATIVE_CACHE);
+          await store(() => cache.set(cacheKey, sentinel, TTL.NEGATIVE_CACHE));
           return null;
         }
       }
@@ -1053,13 +1059,13 @@ export async function getConstructorProfile(constructorId: string): Promise<Cons
         isIncomplete,
       };
 
-      await cache.set(cacheKey, result, isIncomplete ? CACHE_TTL.ONE_MINUTE : TTL.CONSTRUCTOR_PROFILE);
+      await store(() => cache.set(cacheKey, result, isIncomplete ? CACHE_TTL.ONE_MINUTE : TTL.CONSTRUCTOR_PROFILE));
       return result;
     } finally {
-      inFlightConstructorProfiles.delete(cacheKey);
+      inFlightConstructorProfiles.delete(flight);
     }
   })();
 
-  inFlightConstructorProfiles.set(cacheKey, promise);
+  inFlightConstructorProfiles.set(flight, promise);
   return promise;
 }
