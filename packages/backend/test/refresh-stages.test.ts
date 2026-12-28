@@ -70,14 +70,17 @@ async function patchState(patch: Partial<RefreshState>): Promise<void> {
   await saveState({ ...(await loadState()), ...patch });
 }
 
-/** One run that learns the present data, with all profiles done. The next run then sees only what changes. */
+/** One run that learns the present data, with all profiles done and the site warmed. The next run then sees only what changes. */
 async function settle(): Promise<void> {
   world.failing = [{ match: PROFILE_REQUEST, status: 400 }];
   await runRefresh();
   world.failing = [];
   const { standings } = await loadState();
   assert.ok(standings, `the first run did not finish: ${output.slice(-5).join('\n')}`);
-  await patchState({ profiles: { standings, done: [], isComplete: true } });
+  await patchState({
+    profiles: { standings, done: [], isComplete: true },
+    warming: { version: world.version, next: 0, isComplete: true },
+  });
   resetBackgroundBudget();
   world.clearLog();
 }
@@ -150,7 +153,7 @@ describe('requests to the site', () => {
 
   test('a page that fails does not stop the others', async () => {
     world.siteStatus = 500;
-    await openPages(['/a', '/b']);
+    assert.deepEqual(await openPages(['/a', '/b']), ['/a', '/b'], 'the pages that failed');
     assert.deepEqual(world.opened.map(({ path }) => path), ['/a', '/b']);
     assert.ok(output.some((line) => line.includes('/a') && line.includes('500')));
   });
@@ -397,11 +400,11 @@ test('a site that does not answer costs only the look for changes, and the refre
   assert.ok(world.log.indexOf('version') < world.log.indexOf('jolpica /current/next'));
 });
 
-test('a run without work does not ask the site', async () => {
+test('a run without work asks the site only for its version', async () => {
   await afterRace();
   await nextRun();
   assert.ok(world.requests.length > 0, 'the check itself ran');
-  assert.ok(!world.log.includes('version'));
+  assert.deepEqual(world.log.filter((line) => !line.startsWith('jolpica ')), ['version']);
 });
 
 // Counted from the start of the run, so that the check itself gets the older data
@@ -1037,6 +1040,33 @@ test('profiles leave a part of the budget, so that the next results are not held
   assert.deepEqual(scopes(), ['core', 'details']);
 });
 
+// Different amounts, so that the reserve is reached at different places of a profile
+for (const spent of [1, 2, 3, 4]) test(`a profile stops at the reserve, and the complete ones before it are sent (${spent} spent before)`, async () => {
+  await afterRace();
+  publishRound2();
+  for (let i = 0; i < spent; i++) spendBackgroundRequest();
+  await nextRun();
+  assert.equal(backgroundRequestsLeft(), 80);
+  const started = world.requests.filter((path) => /^\/(drivers|constructors)\/[a-z_]+$/.test(path)).length;
+  const sent = idsOf(marksOf('profiles')).length;
+  assert.ok(sent > 3 && started - sent <= 1, `${started} started, ${sent} sent`);
+});
+
+test('the list of profiles stops at the reserve too', async () => {
+  await afterRace();
+  publishRound2();
+  await nextRun();
+  // Three weeks later nothing is checked any more, but the list has to be loaded again
+  mock.timers.tick(20 * DAY);
+  await patchState({ dailyAt: Date.now() });
+  resetBackgroundBudget();
+  while (backgroundRequestsLeft() > 83) spendBackgroundRequest();
+  world.clearLog();
+  await runRefresh();
+  assert.ok(world.requests.includes(`/${world.season}/drivers?limit=100`), world.requests.join('\n'));
+  assert.equal(backgroundRequestsLeft(), 80);
+});
+
 test('one profile that cannot be loaded does not hold up the others and is tried again', async () => {
   await afterRace();
   publishRound2();
@@ -1069,7 +1099,7 @@ test('broken profiles at the front do not block the others, and alone they are t
   const isTried = () => world.requests.some((path) => /^\/drivers\/[a-z_]+/.test(path));
   await nextRun();
   assert.ok(!isTried());
-  assert.ok(!world.log.includes('version'), 'nothing to do, so the site is not asked');
+  assert.deepEqual(world.log.filter((line) => /^(version|mark|open )/.test(line)), ['version'], 'nothing to do');
   world.failing = [];
   await nextRun(HOUR);
   assert.deepEqual(idsOf(marksOf('profiles')).sort(), broken.map((name) => `driver:${name}`).sort());

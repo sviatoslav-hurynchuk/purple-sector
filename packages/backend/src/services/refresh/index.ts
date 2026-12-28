@@ -15,6 +15,7 @@ import {
   rememberSessions,
 } from './stages';
 import { loadState, saveState, type RefreshState } from './state';
+import { warmStep } from './warming';
 
 let isRunning = false;
 let isMissingSettingLogged = false;
@@ -119,5 +120,8 @@ async function refresh(now: number): Promise<void> {
     },
     { fresh: true }
   );
-  // Warming after a frontend deploy goes here: outside of the fresh context, and only if the core stage did not run
+  // Outside of the fresh context, because copies are good enough. A run with new core data has done enough already.
+  if (rounds) return;
+  const warmed = await warmStep(state, now, version);
+  if (warmed !== state) await save(warmed);
 }

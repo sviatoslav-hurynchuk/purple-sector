@@ -64,19 +64,25 @@ export async function siteVersion(): Promise<string> {
   return version;
 }
 
-/** Opens pages one at a time. A page that fails is only logged: the next visitor or its own lifetime renews it. */
-export async function openPages(paths: string[]): Promise<void> {
+/**
+ * Opens pages one at a time and returns those that failed. They are only logged: the next visitor or their own lifetime
+ * renews them.
+ */
+export async function openPages(paths: string[]): Promise<string[]> {
+  const failed: string[] = [];
   for (const path of paths) {
     try {
       await request(path, PAGE_TIMEOUT_MS, false);
     } catch (err) {
       console.warn('[Refresh] Page not opened.', err instanceof Error ? err.message : err);
+      failed.push(path);
     }
   }
+  return failed;
 }
 
 /** Address with the season, then the one without it, which visitors open for the current season. */
-const bothForms = (season: string, page: string) => [`/${season}${page}`, page];
+export const bothForms = (season: string, page: string) => [`/${season}${page}`, page];
 
 export function corePaths(season: string, rounds: string[]): string[] {
   return [

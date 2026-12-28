@@ -2,7 +2,7 @@ import { readRaceSession } from '../../routes/openf1';
 import { readLaps, readNextRace, readPitStops, readRace, readSchedule } from '../../routes/races';
 import { isTitleUnknown, readConstructorStandings, readDriverStandings } from '../../routes/standings';
 import type { Race } from '../../types/f1';
-import { allowOlderValues, backgroundRequestsLeft } from '../background';
+import { allowOlderValues, BackgroundPausedError, backgroundRequestsLeft, runInBackground } from '../background';
 import { cache } from '../cache';
 import { getSeasonHeadToHead } from '../head-to-head';
 import {
@@ -29,8 +29,8 @@ const MAX_PROFILES = 3;
 /** With more failures than this the source is probably down, and going on would only use up the budget. */
 const MAX_FAILED_PROFILES = 2;
 /**
- * Profiles need more than an hour of the budget. They leave this much for the checks, one core stage and the details
- * of a race, so that the next results do not wait until the hour is over.
+ * Profiles and the warming need more than an hour of the budget. They leave this much for the checks, one core stage
+ * and the details of a race, so that the next results do not wait until the hour is over.
  */
 const RESERVED_REQUESTS = 80;
 const DAY_MS = 86_400_000;
@@ -41,7 +41,7 @@ const DAY_MS = 86_400_000;
  * Runs one small part of a stage. A value that did not reach Redis is only in the memory of this process, while
  * Redis can still hold the old one, so the stage must not go on to mark pages.
  */
-async function load<T>(read: () => Promise<T>): Promise<T> {
+export async function load<T>(read: () => Promise<T>): Promise<T> {
   const value = await read();
   if (!cache.isConnected()) throw new Error('Redis is not connected, so the new data is not stored.');
   return value;
@@ -177,7 +177,7 @@ async function loadCore(season: string, rounds: string[]): Promise<{ standings: 
   return { standings, sessions };
 }
 
-async function loadStandings(season: string, round?: string): Promise<void> {
+export async function loadStandings(season: string, round?: string): Promise<void> {
   const drivers = await load(() => readDriverStandings(season, round));
   const constructors = await load(() => readConstructorStandings(season, round));
   if (isTitleUnknown(drivers.data) || isTitleUnknown(constructors.data)) {
@@ -296,9 +296,16 @@ interface Profile {
 
 const profileKey = ({ kind, id }: Profile) => `${kind}:${id}`;
 
-const isProfileAffordable = () => backgroundRequestsLeft() > RESERVED_REQUESTS;
+/** Whether work that can wait may go on. */
+export const hasSpareRequests = () => backgroundRequestsLeft() > RESERVED_REQUESTS;
 
-async function loadProfile({ kind, id }: Profile): Promise<void> {
+/**
+ * Runs work that can wait. The check above is not enough: one page can need a dozen requests, and stale copies are
+ * renewed after their reader has gone on.
+ */
+export const keepReserve = <T>(work: () => Promise<T>) => runInBackground(work, { reserve: RESERVED_REQUESTS });
+
+export async function loadProfile({ kind, id }: Profile): Promise<void> {
   const profile = await load<{ isIncomplete?: boolean } | null>(() =>
     kind === 'driver' ? getDriverProfile(id) : getConstructorProfile(id)
   );
@@ -307,7 +314,7 @@ async function loadProfile({ kind, id }: Profile): Promise<void> {
 
 /** Whether profiles do not match the standings that the core stage sent last, and some of them can be loaded now. */
 export function areProfilesDue({ standings, profiles }: RefreshState, now: number): boolean {
-  if (standings === undefined || !isProfileAffordable()) return false;
+  if (standings === undefined || !hasSpareRequests()) return false;
   if (profiles?.standings !== standings) return true;
   return !profiles.isComplete && (profiles.retryAt === undefined || now >= profiles.retryAt);
 }
@@ -326,7 +333,7 @@ export async function refreshProfiles(
   const saveProfiles = (more: Partial<ProfilesState> = {}) =>
     save({ ...state, profiles: { standings, done, ...(failed.length > 0 && { failed }), ...more } });
 
-  const { drivers, teams } = await load(currentProfiles);
+  const { drivers, teams } = await keepReserve(() => load(currentProfiles));
   const pending = [
     ...drivers.map((id): Profile => ({ kind: 'driver', id })),
     ...teams.map((id): Profile => ({ kind: 'team', id })),
@@ -353,11 +360,13 @@ export async function refreshProfiles(
 
   let failures = 0;
   for (const profile of pending) {
-    if (!isProfileAffordable()) break;
+    if (!hasSpareRequests()) break;
     try {
-      await loadProfile(profile);
+      await keepReserve(() => loadProfile(profile));
       batch.push(profile);
     } catch (err) {
+      // Only the reserve is left, which is no reason to load the complete profiles of this batch again
+      if (err instanceof BackgroundPausedError && backgroundRequestsLeft() > 0) break;
       const key = profileKey(profile);
       logFailure(`Profile ${key}`, err);
       failed = [...failed.filter((other) => other !== key), key];

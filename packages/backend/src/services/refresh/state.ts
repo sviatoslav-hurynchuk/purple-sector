@@ -36,7 +36,8 @@ export interface RefreshState {
   details: Record<string, DetailsState>; // key `${season}:${round}`
   profiles?: ProfilesState;
   dailyAt?: number;
-  warming?: { version: string; next: number };
+  /** Pages opened after the last deploy of the site. `next` is the place in the list of `warmingPaths`. */
+  warming?: { version: string; next: number; isComplete?: boolean };
 }
 
 const STATE_KEY = 'f1:refresh:state:v1';

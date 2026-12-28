@@ -16,21 +16,31 @@ export class BackgroundPausedError extends Error {
 
 interface BackgroundContext {
   freshSince?: number;
+  /** Requests of the hourly budget that this work leaves to more urgent work. */
+  reserve?: number;
 }
 
 const context = new AsyncLocalStorage<BackgroundContext>();
 
 /**
  * Runs work under the background budget. With fresh, cached values older than the start of the call are not used.
- * A nested call without fresh keeps the freshness of the outer one.
+ * A nested call without fresh keeps the freshness of the outer one, and in the same way the reserve.
  * Fresh runs must not overlap: of two, the older one wins, because what it stores looks newer to the write guard.
  */
-export function runInBackground<T>(work: () => Promise<T>, options: { fresh?: boolean } = {}): Promise<T> {
-  return context.run({ freshSince: options.fresh ? Date.now() : freshSince() }, work);
+export function runInBackground<T>(
+  work: () => Promise<T>,
+  options: { fresh?: boolean; reserve?: number } = {}
+): Promise<T> {
+  const { fresh, reserve = backgroundReserve() } = options;
+  return context.run({ freshSince: fresh ? Date.now() : freshSince(), reserve }, work);
 }
 
 export function freshSince(): number | undefined {
   return context.getStore()?.freshSince;
+}
+
+export function backgroundReserve(): number {
+  return context.getStore()?.reserve ?? 0;
 }
 
 export function isBackground(): boolean {
@@ -39,7 +49,7 @@ export function isBackground(): boolean {
 
 /** Runs a read inside a fresh context that accepts older cached values too. */
 export function allowOlderValues<T>(read: () => Promise<T>): Promise<T> {
-  return isBackground() ? context.run({}, read) : read();
+  return isBackground() ? context.run({ reserve: backgroundReserve() }, read) : read();
 }
 
 // ── Keeping visitors and background work apart ───────────────────────────────
@@ -118,22 +128,23 @@ let spentAt: number[] = [];
 let requestCount = 0;
 let pausedUntil = 0;
 
-/** The reason why background work may send nothing at the moment, if there is one. */
-export function backgroundRefusal(): BackgroundPausedError | undefined {
+/** The reason why background work may send nothing at the moment, if there is one. The reserve counts as used. */
+export function backgroundRefusal(reserve = 0): BackgroundPausedError | undefined {
   const now = Date.now();
   if (now < pausedUntil) {
     return new BackgroundPausedError(`Background work is paused for ${Math.ceil((pausedUntil - now) / 1000)}s.`);
   }
   spentAt = spentAt.filter((time) => time > now - WINDOW_MS);
-  if (spentAt.length >= BACKGROUND_REQUESTS_PER_HOUR) {
-    return new BackgroundPausedError(`Background work has used its ${BACKGROUND_REQUESTS_PER_HOUR} requests of this hour.`);
+  const allowed = BACKGROUND_REQUESTS_PER_HOUR - reserve;
+  if (spentAt.length >= allowed) {
+    return new BackgroundPausedError(`Background work has used its ${allowed} requests of this hour.`);
   }
   return undefined;
 }
 
 /** Counts one request sent to Jolpica. Throws BackgroundPausedError when the budget is used up or background work is paused. */
-export function spendBackgroundRequest(): void {
-  const refusal = backgroundRefusal();
+export function spendBackgroundRequest(reserve = 0): void {
+  const refusal = backgroundRefusal(reserve);
   if (refusal) throw refusal;
   spentAt.push(Date.now());
   requestCount++;

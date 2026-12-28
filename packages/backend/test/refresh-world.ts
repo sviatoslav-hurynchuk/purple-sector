@@ -56,6 +56,8 @@ export class World {
   /** Answers matching requests with a status, or never. */
   failing: { match: RegExp; status: number | 'hangs' }[] = [];
   siteStatus = 200;
+  /** Changes with every deploy of the site. */
+  version = 'v1';
   /** Only for marks, while the site answers everything else. */
   markStatus = 200;
   /** Called with each Jolpica path before it is answered, so that data can change in the middle of a run. */
@@ -193,11 +195,12 @@ export class World {
       this.opened.push({ path, at, secret });
       await this.onOpen(path);
       if (this.failing.some(({ match, status }) => status === 'hangs' && match.test(SITE + path))) return hang(init);
-      return new Response('<html></html>', { status: this.siteStatus });
+      const failure = this.failing.find(({ match }) => match.test(SITE + path))?.status;
+      return new Response('<html></html>', { status: typeof failure === 'number' ? failure : this.siteStatus });
     }
     if (init?.method !== 'POST') {
       this.log.push('version');
-      return this.siteStatus === 200 ? Response.json({ version: 'v1' }) : new Response(null, { status: this.siteStatus });
+      return this.siteStatus === 200 ? Response.json({ version: this.version }) : new Response(null, { status: this.siteStatus });
     }
     const body = JSON.parse(String(init.body));
     this.log.push('mark');

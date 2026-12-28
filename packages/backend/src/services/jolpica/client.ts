@@ -3,6 +3,7 @@ import {
   BackgroundPausedError,
   allParts,
   backgroundRefusal,
+  backgroundReserve,
   guardWrite,
   inFlightKey,
   isBackground,
@@ -57,6 +58,8 @@ interface JolpicaQueueItem {
   timeoutMs: number;
   /** Set by the caller, because a timer of any other request can send the item. */
   background: boolean;
+  /** Of the background budget, also set by the caller. */
+  reserve: number;
   resolve: (res: Response) => void;
   reject: (err: unknown) => void;
 }
@@ -115,7 +118,7 @@ function enqueueJolpicaRequest(
       return;
     }
     const queue = background ? BACKGROUND_QUEUE : VISITOR_QUEUE;
-    queue.push({ url, options, retries, timeoutMs, background, resolve, reject });
+    queue.push({ url, options, retries, timeoutMs, background, reserve: backgroundReserve(), resolve, reject });
     processJolpicaQueue();
   });
 }
@@ -124,9 +127,12 @@ function enqueueJolpicaRequest(
 function takeNextItem(): JolpicaQueueItem | undefined {
   const visitor = VISITOR_QUEUE.shift();
   if (visitor) return visitor;
-  const refusal = backgroundRefusal();
-  if (refusal) BACKGROUND_QUEUE.splice(0).forEach((item) => item.reject(refusal));
-  return BACKGROUND_QUEUE.shift();
+  for (let item = BACKGROUND_QUEUE.shift(); item; item = BACKGROUND_QUEUE.shift()) {
+    const refusal = backgroundRefusal(item.reserve);
+    if (!refusal) return item;
+    item.reject(refusal);
+  }
+  return undefined;
 }
 
 function processJolpicaQueue(): void {
@@ -146,7 +152,7 @@ function processJolpicaQueue(): void {
       let lastError: unknown;
       for (let attempt = 0; attempt <= item.retries; attempt++) {
         // First, so that background work leaves at a pause instead of holding a place in the queue
-        if (item.background) spendBackgroundRequest();
+        if (item.background) spendBackgroundRequest(item.reserve);
         await waitForJolpicaPause(item.url);
         try {
           const signal = AbortSignal.timeout(item.timeoutMs);
