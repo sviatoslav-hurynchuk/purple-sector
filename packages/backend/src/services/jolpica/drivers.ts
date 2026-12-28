@@ -200,17 +200,18 @@ export async function getDriverProfile(driverId: string): Promise<DriverProfile 
 
       const validDriver: Driver = driver;
 
+      const seasons = seasonsRes?.MRData?.SeasonTable?.Seasons?.map((s) => s.season) ?? [];
+      const currentSeason = getCurrentSeason();
+      const racesNow = hasFallback || seasons.includes(currentSeason);
+
       // Fetch official stats safely with givenName to prevent surname collisions
       const officialStats =
-        (await getOfficialF1DriverStats(id, validDriver.givenName).catch(() => null)) ??
+        (await getOfficialF1DriverStats(id, validDriver.givenName, racesNow).catch(() => null)) ??
         (await earlierCopy<DriverProfile>(cacheKey))?.officialStats ??
         null;
       if (officialStats?.bio?.dateOfBirth && !validDriver.dateOfBirth) {
         validDriver.dateOfBirth = officialStats.bio.dateOfBirth;
       }
-
-      const seasons = seasonsRes?.MRData?.SeasonTable?.Seasons?.map((s) => s.season) ?? [];
-      const currentSeason = getCurrentSeason();
 
       // If Jolpica returned seasons, fetch each season's standing (cached individually with limited concurrency)
       let seasonHistory: DriverSeasonStanding[] = [];
@@ -252,7 +253,6 @@ export async function getDriverProfile(driverId: string): Promise<DriverProfile 
       }
 
       // Fetch live standings and championship clinch status for the current season (Single Source of Truth)
-      const racesNow = hasFallback || seasons.includes(currentSeason);
       const [liveStandings, clinchStatus] = await allParts([
         getDriverStandings(currentSeason).catch((err: unknown) => {
           if (racesNow) markIncomplete(err);

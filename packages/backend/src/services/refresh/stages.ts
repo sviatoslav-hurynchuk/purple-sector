@@ -21,12 +21,15 @@ import {
   getDriverStandings,
   getSeasonConstructors,
   getSeasonDrivers,
+  getSeasonQualifying,
+  getSeasonResults,
   type RaceResult,
 } from '../jolpica';
 import { getRaceHighlights } from '../openf1';
 import { dropReliabilityHistories, getSeasonReliability } from '../reliability';
 import type { Findings, FoundDetails } from './detection';
 import { logFailure } from './failure';
+import { checkSeasonLists } from './season-lists';
 import { detailsKey, raceEndedAt, RESULT_SESSIONS, SESSION_RESULTS, sessionKey } from './sessions';
 import { corePaths, detailsPaths, MARK_DELAY_MS, markOutdated, openPages, type RefreshScope } from './site';
 import { contentHash, RETRY_MS, type DetailsState, type ProfilesState, type RefreshState } from './state';
@@ -43,8 +46,8 @@ const MAX_FAILED_PROFILES = 2;
 const RESERVED_REQUESTS = 80;
 /** One look at the standings is shorter than their minute, so the second or third normally finds them all. */
 const MAX_LOOKS_AT_STANDINGS = 3;
-/** Jolpica's own cache is 10 minutes old at most. If a race is missing for longer, it will not come with another try. */
-const MAX_TRIES_FOR_SEASON_RESULTS = 3;
+/** Each attempt of the core stage costs about 26 requests, and details and profiles need the hour too. */
+const CORE_RETRY_MS = 30 * 60_000;
 const DAY_MS = 86_400_000;
 /**
  * Later in a run nothing that can wait is started, so that the run normally ends before the next one is due in 10
@@ -85,14 +88,12 @@ async function renewPages(
 /** Rounds whose race pages the core stage renews, or null when there is no reason to run it. */
 export function planCore(state: RefreshState, findings: Findings, now: number): string[] | null {
   const isDaily = isDailyDue(state, now);
-  const changed = findings.sessions.filter(({ key, hash }) => hash && hash !== state.sessions[key]?.hash);
-  const { standings } = findings;
-  const haveStandingsChanged = standings !== undefined && standings.hash !== state.standings;
-  if (!isDaily && changed.length === 0 && !haveStandingsChanged) return null;
+  const changes = changesIn(state, findings);
+  if (!isDaily && Object.keys(changes).length === 0) return null;
 
-  const rounds = changed.map(({ round }) => round);
+  const rounds = findings.sessions.filter(({ key }) => changes[key]).map(({ round }) => round);
   // The standings after that round have a copy of their own
-  if (haveStandingsChanged && standings.round) rounds.push(standings.round);
+  if (changes.standings && findings.standings?.round) rounds.push(findings.standings.round);
   if (isDaily) {
     const hasEnded = (race: Race) => (raceEndedAt(race) ?? Infinity) <= now;
     const latest = findings.races.filter(hasEnded).at(-1);
@@ -100,6 +101,26 @@ export function planCore(state: RefreshState, findings: Findings, now: number): 
     for (const race of [latest, upcoming]) if (race) rounds.push(race.round);
   }
   return [...new Set(rounds)].slice(0, MAX_ROUNDS);
+}
+
+/** Hashes that differ from what was sent last, by session, and of the standings. */
+function changesIn(state: RefreshState, { sessions, standings }: Findings): Record<string, string> {
+  const changes: Record<string, string> = {};
+  for (const { key, hash } of sessions) if (hash && hash !== state.sessions[key]?.hash) changes[key] = hash;
+  if (standings && standings.hash !== state.standings) changes.standings = standings.hash;
+  return changes;
+}
+
+/** The next run tries again after one failure. After more it has to wait, but not with results it has not tried yet. */
+export function isCoreWaiting({ core, ...state }: RefreshState, findings: Findings, now: number): boolean {
+  if (!core || core.failures < 2 || now - core.failedAt >= CORE_RETRY_MS) return false;
+  return Object.entries(changesIn(state, findings)).every(([key, hash]) => core.seen[key] === hash);
+}
+
+export function rememberFailedCore(state: RefreshState, findings: Findings, now: number): RefreshState {
+  // Together with earlier ones, because a check does not always get to every session
+  const seen = { ...state.core?.seen, ...changesIn(state, findings) };
+  return { ...state, core: { failures: (state.core?.failures ?? 0) + 1, failedAt: now, seen } };
 }
 
 function isDailyDue({ dailyAt }: RefreshState, now: number): boolean {
@@ -124,6 +145,7 @@ export async function refreshCore(
     ...rememberSessions(state, findings, now, loaded.sessions),
     standings: isAsSeen ? loaded.standings : state.standings,
     dailyAt: isDailyDue(state, now) ? now : state.dailyAt,
+    core: undefined,
   };
 }
 
@@ -173,18 +195,19 @@ async function loadCore(season: string, rounds: string[]): Promise<{ standings: 
   const constructors = await load(() => getConstructorStandings(season));
   const standings = contentHash([drivers, constructors]);
   const sessions = new Map<string, string>();
+  const races: RaceResult[] = [];
   for (const round of rounds) {
     const { data } = await load(() => readRace(season, round));
     if (!data) throw new Error(`Round ${round} is in the schedule, but Jolpica has no such race.`);
     const race: RaceResult = data;
+    races.push(race);
     for (const session of RESULT_SESSIONS) {
       const results = race[SESSION_RESULTS[session].field];
       if (results?.length) sessions.set(sessionKey(season, round, session), contentHash(results));
     }
   }
 
-  const raced = rounds.filter((round) => sessions.has(sessionKey(season, round, 'race')));
-  const reliability = await loadComparisons(season, raced);
+  const reliability = await loadComparisons(season, races);
   await load(() => getSeasonDrivers(season));
   const teams = await load(() => getSeasonConstructors(season));
   await load(() =>
@@ -202,33 +225,18 @@ async function loadCore(season: string, rounds: string[]): Promise<{ standings: 
   return { standings, sessions };
 }
 
-/** Tries for races that were missing from the season results. Kept for a race that never came, so that it is final. */
-const triesForRace = new Map<string, number>();
-
 /**
- * Together, because both need all results of the season: up to six requests, which they then share. Throws when one of
- * the given races is missing. The season results have an address of their own and can come from Jolpica's cache, which
- * is older than the race, and the hashes would then say that everything is done.
+ * Both need all results of the season: up to six requests. The lists are loaded here and given to both, so that they
+ * are checked before anything is built from them, and the check costs no requests.
  */
-async function loadComparisons(season: string, raced: string[] = []): Promise<SeasonReliabilityResponse> {
-  const [headToHead, reliability] = await load(() =>
-    allParts([getSeasonHeadToHead(season), getSeasonReliability(season)])
+async function loadComparisons(season: string, races: RaceResult[]): Promise<SeasonReliabilityResponse> {
+  const results = await load(() => getSeasonResults(season));
+  const qualifying = await load(() => getSeasonQualifying(season));
+  const lists = { results, qualifying };
+  checkSeasonLists(lists, races);
+  const [, reliability] = await load(() =>
+    allParts([getSeasonHeadToHead(season, lists), getSeasonReliability(season, lists)])
   );
-  const included = new Set(reliability.matrix.rounds.map(({ round }) => String(round)));
-  // Head-to-head has only a count. Both are built from the same list, so a lower one comes from an older list.
-  const isOlder = headToHead.completedRaces < reliability.completedRaces;
-  const missing = raced.filter((round) => !included.has(round) || isOlder);
-  for (const round of raced) if (!missing.includes(round)) triesForRace.delete(`${season}:${round}`);
-
-  let canTryAgain = false;
-  for (const round of missing) {
-    const key = `${season}:${round}`;
-    const tries = (triesForRace.get(key) ?? 0) + 1;
-    triesForRace.set(key, tries);
-    if (tries <= MAX_TRIES_FOR_SEASON_RESULTS) canTryAgain = true;
-  }
-  if (canTryAgain) throw new Error(`The season results do not include round ${missing.join(', ')} yet.`);
-  if (missing.length > 0) console.warn(`[Refresh] Goes on without round ${missing.join(', ')} in the season results.`);
   return reliability;
 }
 
@@ -242,7 +250,8 @@ export async function loadStandings(season: string, round?: string): Promise<voi
 
 async function loadFinishedSeason(season: string): Promise<void> {
   const { data: races } = await load(() => readSchedule(season));
-  await loadComparisons(season);
+  // Together, because both need all results of the season, which they then share
+  await load(() => allParts([getSeasonHeadToHead(season), getSeasonReliability(season)]));
   await load(() => getSeasonConstructors(season));
   await loadStandings(season);
   // The home page sums up the season with its last race when no next race is known
@@ -393,6 +402,12 @@ export async function loadProfileStandings(hasTeams: boolean): Promise<void> {
   }
 }
 
+/** In the form of the detection. Asks for nothing right after `currentProfiles`, which loads the same lists. */
+async function currentStandingsHash(): Promise<string> {
+  const season = getCurrentSeason();
+  return contentHash([await getDriverStandings(season), await getConstructorStandings(season)]);
+}
+
 /** Whether profiles do not match the standings that the core stage sent last, and some of them can be loaded now. */
 export function areProfilesDue({ standings, profiles }: RefreshState, now: number): boolean {
   if (standings === undefined || !hasSpareRequests()) return false;
@@ -415,6 +430,8 @@ export async function refreshProfiles(
     save({ ...state, profiles: { standings, done, ...(failed.length > 0 && { failed }), ...more } });
 
   const { drivers, teams } = await keepReserve(() => load(currentProfiles));
+  // While the core stage fails, the profiles would show standings that no other page has yet
+  if (state.core && (await keepReserve(() => load(currentStandingsHash))) !== standings) return;
   const pending = [
     ...drivers.map((id): Profile => ({ kind: 'driver', id })),
     ...teams.map((id): Profile => ({ kind: 'team', id })),

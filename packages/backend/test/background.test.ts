@@ -704,7 +704,7 @@ test('a fresh profile takes the official numbers from the stored one when their 
   await getDriverProfile('antonelli');
   answer([[/formula1\.com/, '<dt>Team Chief</dt><dd>Earlier Chief</dd>'], ...FERRARI_ROUTES]);
   await getConstructorProfile('ferrari');
-  await cache.del('f1:official:driver:v2:kimi-antonelli');
+  await cache.del('f1:official:driver:current:v1:kimi-antonelli');
   await cache.del('f1:official:team:ferrari');
   mock.timers.tick(1000);
 
@@ -843,3 +843,57 @@ for (const outcome of ['stored', 'failed'] as const) {
     assert.deepEqual(written, outcome === 'failed' ? [] : ['fresh']);
   });
 }
+
+// ── Official numbers of a driver outside of the registry ─────────────────────
+
+/** A driver the code does not know, with the seasons Jolpica lists. */
+const newcomer = (podiums: number, ...seasons: string[]): Routes => [
+  [/formula1\.com/, `<dt>Grands Prix Entered</dt><dd>40</dd><dt>Podiums</dt><dd>${podiums}</dd>`],
+  [/drivers\/newcomer\.json/, { MRData: { DriverTable: { Drivers: [{ driverId: 'newcomer', givenName: 'New', familyName: 'Comer' }] } } }],
+  [/drivers\/newcomer\/seasons/, { MRData: { SeasonTable: { Seasons: seasons.map((year) => ({ season: year })) } } }],
+  ...ANTONELLI_ROUTES,
+];
+const readNewcomer = async () => (await getDriverProfile('newcomer'))?.officialStats?.career?.podiums;
+
+test('the official numbers of a driver who races this season live for hours, those of a former one for a month', async () => {
+  const original = cache.set;
+  const lifetimes: number[] = [];
+  cache.set = (key, value, seconds) => {
+    if (key.startsWith('f1:official:driver')) lifetimes.push(seconds);
+    return original.call(cache, key, value, seconds);
+  };
+  try {
+    answer(newcomer(1, '2025'));
+    await readNewcomer();
+    await cache.flush('f1:*');
+    answer(newcomer(1, '2025', '2026'));
+    await readNewcomer();
+  } finally {
+    cache.set = original;
+  }
+  assert.equal(lifetimes[0], CACHE_TTL.THIRTY_DAYS);
+  assert.ok(lifetimes[1] <= CACHE_TTL.TWELVE_HOURS, String(lifetimes[1]));
+});
+
+test('a fresh run renews numbers that were stored for a month before the driver joined the grid', async () => {
+  answer(newcomer(1, '2025'));
+  assert.equal(await readNewcomer(), 1);
+  // Two runs, because the second one meets what the first one stored
+  for (const podiums of [2, 3]) {
+    mock.timers.tick(HOUR);
+    answer(newcomer(podiums, '2025', '2026'));
+    assert.equal(await runInBackground(readNewcomer, FRESH), podiums);
+  }
+});
+
+test('the numbers from before a driver joined the grid are used while formula1.com does not answer', async () => {
+  for (const read of [readNewcomer, () => runInBackground(readNewcomer, FRESH)]) {
+    await cache.flush('f1:*');
+    answer(newcomer(1, '2025'));
+    await readNewcomer();
+    await cache.del('f1:driver:profile:v4:newcomer');
+    mock.timers.tick(HOUR);
+    answer([[/formula1\.com/, 404], ...newcomer(2, '2025', '2026')]);
+    assert.equal(await read(), 1);
+  }
+});

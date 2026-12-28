@@ -27,6 +27,14 @@ export interface ProfilesState {
   retryAt?: number;
 }
 
+export interface CoreFailures {
+  /** In a row. */
+  failures: number;
+  failedAt: number;
+  /** Hashes of the changes that the failed attempts were about, by session, and of the standings. */
+  seen: Record<string, string>;
+}
+
 /** Wait before something that failed is loaded again, because each attempt can cost many requests. */
 export const RETRY_MS = 3_600_000;
 
@@ -36,10 +44,12 @@ export interface RefreshState {
   sessions: Record<string, { hash?: string; checkedAt: number }>; // key `${season}:${round}:${session}`
   details: Record<string, DetailsState>; // key `${season}:${round}`
   profiles?: ProfilesState;
+  /** Set while the core stage fails. */
+  core?: CoreFailures;
   dailyAt?: number;
   /** Pages opened after the last deploy of the site. `next` is the place in the list of `warmingPaths`. */
   warming?: { version: string; next: number; isComplete?: boolean };
-  /** Times of the Jolpica requests of the last hour, set with every save. A restart must not give a new budget. */
+  /** Times of the Jolpica requests of the last hour, set with every save and after every run that sent some. A restart must not give a new budget. */
   spentAt?: number[];
 }
 

@@ -5,7 +5,7 @@ import { after, afterEach, before, beforeEach, mock, test } from 'node:test';
 import express from 'express';
 import openF1Router from '../src/routes/openf1';
 import { cache } from '../src/services/cache';
-import { buildDriverMap, getRaceHighlights, getRaceSessionData } from '../src/services/openf1';
+import { buildDriverMap, canRaceDataGrow, getRaceHighlights, getRaceSessionData } from '../src/services/openf1';
 import { recordCacheKeys, stubFetch } from './helpers';
 
 type Routes = Parameters<typeof stubFetch>[0];
@@ -407,4 +407,65 @@ test('the full answer of a race OpenF1 does not list yet', async () => {
     answer([NO_SESSION, ...race(OLD)]);
     assert.equal((await get('/race/2026/1?strict=1')).status, 404);
   });
+});
+
+test('malformed addresses are refused without a request', async () => {
+  let requests = 0;
+  answer([]);
+  const stubbed = globalThis.fetch;
+  globalThis.fetch = ((input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    if (!String(input).includes('127.0.0.1')) requests++;
+    return stubbed(input, init);
+  }) as typeof fetch;
+  cleanups.push(() => void (globalThis.fetch = stubbed));
+  await withServer(async (get) => {
+    for (const path of ['/race/%/1', '/session/%/1', '/race/%/1/highlights', '/sessions/%']) {
+      for (const season of ['2026x', '02026', '2026.5', 'NaN', '1949', '2028']) {
+        const res = await get(path.replace('%', season));
+        assert.equal(res.status, 400, `${path} ${season}`);
+        assert.deepEqual(await res.json(), {
+          error: `Invalid season: ${season}. Season must be a 4-digit year between 1950 and 2027.`,
+        });
+      }
+    }
+    for (const path of ['/race/2026/%', '/session/2026/%', '/race/2026/%/highlights']) {
+      for (const round of ['1x', '0', '-1', '01', 'x', '1.5']) {
+        const res = await get(path.replace('%', round));
+        assert.equal(res.status, 400, `${path} ${round}`);
+        assert.deepEqual(await res.json(), { error: 'Invalid round parameter. Must be a positive integer.' });
+      }
+    }
+    for (const list of ['drivers', 'stints', 'weather', 'race_control']) {
+      const res = await get(`/${list}/9472x`);
+      assert.equal(res.status, 400, list);
+      assert.deepEqual(await res.json(), { error: 'Invalid sessionKey: 9472x' });
+    }
+  });
+  assert.equal(requests, 0);
+});
+
+test('valid addresses before OpenF1 keep their answers', async () => {
+  await withServer(async (get) => {
+    for (const path of ['/race/2022/1', '/session/2022/1', '/race/2022/1/highlights', '/sessions/2022']) {
+      assert.equal((await get(path)).status, 404, path);
+    }
+    const res = await get('/race/2022/1');
+    assert.deepEqual(await res.json(), {
+      error: 'OpenF1 telemetry is only available for 2023+ seasons (requested season: 2022).',
+    });
+  });
+});
+
+test('whether data can grow is answered without a request when the season or round is no number', async () => {
+  const asked: string[] = [];
+  answer([]);
+  const stubbed = globalThis.fetch;
+  globalThis.fetch = ((input: Parameters<typeof fetch>[0]) => {
+    asked.push(String(input));
+    return stubbed(input);
+  }) as typeof fetch;
+  cleanups.push(() => void (globalThis.fetch = stubbed));
+  assert.equal(await canRaceDataGrow('2026x', '1', null), false);
+  assert.equal(await canRaceDataGrow('2026', 'x', null), false);
+  assert.deepEqual(asked, []);
 });

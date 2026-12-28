@@ -6,6 +6,7 @@ import {
   resetBackgroundBudget,
   runInBackground,
   spendBackgroundRequest,
+  spentBackgroundRequests,
 } from '../src/services/background';
 import { cache, connectRedis } from '../src/services/cache';
 import { currentProfiles, jolpicaFetch } from '../src/services/jolpica';
@@ -372,8 +373,8 @@ test('the site refuses the mark: nothing is remembered and the next run tries ag
   await nextRun();
   assert.ok(world.log.includes('mark'));
   assert.deepEqual(world.opened, []);
-  // That the laps were asked for is noted apart, and so are the requests of this hour
-  const apart = { details: {}, spentAt: [] };
+  // That the laps were asked for is noted apart, and so are the requests of this hour and the failure
+  const apart = { details: {}, spentAt: [], core: undefined };
   assert.deepEqual({ ...(await stateNow()), ...apart }, { ...before, ...apart });
   world.markStatus = 200;
   await nextRun();
@@ -625,6 +626,144 @@ test('season results that never get the race hold up the core stage three times 
   assert.equal(marksOf('core').length, 1);
 });
 
+/** Lets the list of a whole season differ from the sessions themselves. */
+function changeSeasonList(subject: 'results' | 'qualifying', change: (races: any[]) => any[]): { undo: () => void } {
+  const stubbed = globalThis.fetch;
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const answer = await stubbed(input, init);
+    if (!new RegExp(`f1/${world.season}/${subject}\\.json`).test(String(input))) return answer;
+    const body = (await answer.json()) as any;
+    body.MRData.RaceTable.Races = change(body.MRData.RaceTable.Races);
+    return Response.json(body);
+  }) as typeof fetch;
+  return { undo: () => void (globalThis.fetch = stubbed) };
+}
+/** Answers with the list as it is now, whatever changes later. */
+function freezeSeasonList(subject: 'results' | 'qualifying'): { undo: () => void } {
+  const field = subject === 'results' ? 'Results' : 'QualifyingResults';
+  const old = structuredClone(subject === 'results' ? world.results : world.qualifying);
+  return changeSeasonList(subject, (races) =>
+    races.flatMap((race) => {
+      const entries = old[`${race.season}:${race.round}`];
+      return entries ? [{ ...race, [field]: entries }] : [];
+    })
+  );
+}
+const qualifyingEntry = (driverId: string, position: string, Q3?: string) => ({
+  number: position,
+  position,
+  Driver: { driverId, givenName: driverId, familyName: driverId },
+  Constructor: { constructorId: 'mclaren', name: 'mclaren' },
+  Q1: '1:20.000',
+  ...(Q3 && { Q3 }),
+});
+/** The qualifying of round 2 ended an hour ago, its race is tomorrow. */
+async function afterQualifying(): Promise<void> {
+  world.schedule(-14 * 24, 22);
+  world.finish('1');
+  world.setStandings('1', 25, 18);
+  await settle();
+}
+async function disqualifyInRound2(): Promise<void> {
+  Object.assign(world.results[`${world.season}:2`][1], { positionText: 'D', status: 'Disqualified' });
+}
+
+test('head-to-head without the new qualifying is not taken as done, and the next run tries again', async () => {
+  await afterQualifying();
+  const old = freezeSeasonList('qualifying');
+  world.qualifying[`${world.season}:2`] = [qualifyingEntry('norris', '1', '1:18.000'), qualifyingEntry('piastri', '2', '1:18.100')];
+  await nextRun();
+  assert.deepEqual(marksOf('core'), []);
+  old.undo();
+  let rounds: any[] = [];
+  world.onMark = async ({ scope }) => {
+    if (scope === 'core') rounds = (await world.visit(`/api/head-to-head/${world.season}`)).body.teams[0]?.rounds;
+  };
+  await nextRun();
+  assert.deepEqual(coreRounds(), [['2']]);
+  assert.equal(rounds.find(({ round }) => round === 2)?.qualifying.deltaMs, 100);
+});
+
+test('season results with the old classification are not taken as done, and the next run tries again', async () => {
+  await afterRace();
+  publishRound2();
+  await nextRun();
+  const old = freezeSeasonList('results');
+  await disqualifyInRound2();
+  await nextRun();
+  assert.deepEqual(marksOf('core'), []);
+  old.undo();
+  let disqualified = 0;
+  world.onMark = async ({ scope }) => {
+    if (scope === 'core') disqualified = (await world.visit(`/api/reliability/${world.season}`)).body.kpis.totalDsq;
+  };
+  await nextRun();
+  assert.deepEqual(coreRounds(), [['2']]);
+  assert.equal(disqualified, 1);
+});
+
+test('a season list that stays old holds up each correction three times at most', async () => {
+  await afterRace();
+  publishRound2();
+  await nextRun();
+  freezeSeasonList('results');
+  await disqualifyInRound2();
+  const marks: number[] = [];
+  const countRuns = async (runs: number) => {
+    marks.length = 0;
+    for (let run = 0; run < runs; run++) {
+      await nextRun();
+      marks.push(marksOf('core').length);
+    }
+  };
+  await countRuns(5);
+  assert.deepEqual(marks, [0, 0, 0, 1, 0]);
+  assert.ok((await stateNow()).sessions[`${world.season}:2:race`].hash);
+  // Another correction gets tries of its own, because the list may well be renewed for it
+  world.results[`${world.season}:2`][0].points = '20';
+  await countRuns(4);
+  assert.deepEqual(marks, [0, 0, 0, 1]);
+});
+
+test('a season list that is newer than the race costs one run at most', async () => {
+  await afterRace();
+  publishRound2();
+  const newer = changeSeasonList('results', (races) =>
+    races.map((race) =>
+      race.round === '2' ? { ...race, Results: race.Results.map((entry: any) => ({ ...entry, status: 'Engine' })) } : race
+    )
+  );
+  await nextRun();
+  assert.deepEqual(marksOf('core'), []);
+  newer.undo();
+  for (const entry of world.results[`${world.season}:2`]) entry.status = 'Engine';
+  await nextRun();
+  assert.deepEqual(coreRounds(), [['2']]);
+});
+
+test('differences that no page shows do not hold up the core stage', async () => {
+  await afterRace();
+  publishRound2();
+  world.qualifying[`${world.season}:2`] = [qualifyingEntry('norris', '1', '1:18.000'), qualifyingEntry('piastri', '2')];
+  changeSeasonList('results', (races) =>
+    // Split between two pages, in another order, with and without unused fields and with other forms of a number
+    races.flatMap((race) =>
+      [...race.Results].reverse().map(({ grid: _, number: __, ...entry }: any) => ({
+        ...race,
+        Results: [{ ...entry, points: `${entry.points}.0`, Driver: { ...entry.Driver, url: 'x' }, Time: { millis: '1' } }],
+      }))
+    )
+  );
+  changeSeasonList('qualifying', (races) =>
+    races.map((race) => ({
+      ...race,
+      QualifyingResults: [...race.QualifyingResults].reverse().map((entry: any) => ({ ...entry, Q2: '', Q3: entry.Q3 ?? '' })),
+    }))
+  );
+  await nextRun();
+  assert.deepEqual(coreRounds(), [['2']]);
+});
+
 test('a race without classified finishers and one that was cancelled do not hold up the core stage', async () => {
   world.schedule(-14 * 24, -7 * 24, -3, 7 * 24);
   world.finish('1');
@@ -772,6 +911,104 @@ test('late laps and then late radio each refresh the details of that race once',
   await nextRun();
   assert.deepEqual(marksOf('details'), []);
   assert.deepEqual(world.log.filter((line) => line.startsWith('openf1')), [], 'a complete race is not asked about again');
+});
+
+const NEXT_RACE_FAILS = [{ match: /current\/next/, status: 400 }];
+/** Runs as often as given and says for each run whether the core stage was loaded. */
+async function coreAttempts(runs: number, after?: number): Promise<boolean[]> {
+  const attempts: boolean[] = [];
+  for (let run = 0; run < runs; run++) {
+    await nextRun(after);
+    attempts.push(output.some((line) => line.includes('[Refresh] Core data')));
+  }
+  return attempts;
+}
+
+test('a core stage that keeps failing waits half an hour from the second failure on, while details keep their turn', async () => {
+  await afterRace();
+  publishRound2();
+  world.failing = NEXT_RACE_FAILS;
+  assert.deepEqual(await coreAttempts(2), [true, true]);
+  world.laps = [jolpicaLap(1)];
+  assert.deepEqual(await coreAttempts(1), [false]);
+  assert.deepEqual(scopes(), ['details']);
+  assert.deepEqual(await coreAttempts(5), [false, true, false, false, true]);
+  world.failing = [];
+  assert.deepEqual(await coreAttempts(3), [false, false, true]);
+  assert.deepEqual(coreRounds(), [['2']]);
+  assert.equal((await stateNow()).core, undefined, 'a success ends the count');
+});
+
+for (const [name, change] of [
+  ['results', () => world.finish('2', 'norris')],
+  ['standings', () => world.setStandings('2', 44, 43)],
+] as const) {
+  test(`${name} that were not seen at the last failure do not wait`, async () => {
+    await afterRace();
+    publishRound2();
+    world.failing = NEXT_RACE_FAILS;
+    assert.deepEqual(await coreAttempts(3), [true, true, false]);
+    change();
+    assert.deepEqual(await coreAttempts(2), [true, false], 'once, because then they were seen');
+    change();
+    world.failing = [];
+    await disqualifyInRound2();
+    await nextRun();
+    assert.deepEqual(coreRounds(), [['2']]);
+  });
+}
+
+test('a core stage that waits is not forgotten when the race is checked only once a day', async () => {
+  await afterRace();
+  publishRound2();
+  await nextRun();
+  mock.timers.tick(2 * DAY);
+  await patchState({ dailyAt: Date.now() }); // The daily stage must not hide it
+  world.setStandings('2', 44, 43);
+  world.failing = NEXT_RACE_FAILS;
+  assert.deepEqual(await coreAttempts(3), [true, true, false]);
+  world.failing = [];
+  assert.deepEqual(await coreAttempts(1, 30 * MINUTE), [true]);
+  assert.equal(marksOf('core').length, 1);
+});
+
+test('old season results and a pause are no failures, so the core stage does not wait after them', async () => {
+  await afterRace();
+  publishRound2();
+  world.failing = [{ match: /current\/next/, status: 429 }];
+  assert.deepEqual(await coreAttempts(3), [true, true, true]);
+  world.failing = [];
+  hideRound2FromTheSeason();
+  assert.deepEqual(await coreAttempts(4), [true, true, true, true]);
+  assert.deepEqual(coreRounds(), [['2']]);
+});
+
+test('while the core stage waits, profiles go on only with the standings that were sent last', async () => {
+  await afterRace();
+  await patchState({ profiles: undefined });
+  // A result that changes no standings
+  world.finish('2', 'hamilton');
+  world.failing = NEXT_RACE_FAILS;
+  await coreAttempts(2);
+  assert.deepEqual(marksOf('profiles'), []);
+  assert.deepEqual(await coreAttempts(1), [false]);
+  assert.ok(marksOf('profiles').length > 0);
+
+  await coreAttempts(2, HOUR + MINUTE);
+  world.setStandings('2', 43, 43);
+  await nextRun(HOUR);
+  assert.deepEqual(await coreAttempts(1), [false]);
+  assert.deepEqual(marksOf('profiles'), []);
+  assert.deepEqual(world.requests.filter((path) => /^\/(drivers|constructors)\//.test(path)), []);
+});
+
+test('standings that changed unnoticed stop the profiles too while the core stage waits', async () => {
+  await betweenRaces();
+  await patchState({ profiles: undefined, dailyAt: undefined });
+  world.setStandings('1', 26, 18);
+  world.failing = NEXT_RACE_FAILS;
+  assert.deepEqual(await coreAttempts(3), [true, true, false]);
+  assert.deepEqual(marksOf('profiles'), []);
 });
 
 test('details do not wait for a failing core stage, and OpenF1 does not hold up the laps', async () => {
@@ -1173,6 +1410,35 @@ test('a state from before the budget was stored still works', async () => {
   assert.deepEqual(coreRounds(), [['2']]);
 });
 
+for (const [name, prepare] of [
+  ['the core stage fails', () => (world.failing = NEXT_RACE_FAILS)],
+  ['a pause ends the run', () => (world.failing = [{ match: /current\/next/, status: 429 }])],
+  ['the site does not answer', () => (world.siteStatus = 503)],
+] as const) {
+  test(`the spent requests are stored when ${name}`, async () => {
+    // Without a race, whose details would be saved after the core stage
+    await afterQualifying();
+    world.qualifying[`${world.season}:2`] = [qualifyingEntry('norris', '1')];
+    prepare();
+    await nextRun();
+    const spent = spentBackgroundRequests().length;
+    assert.ok(spent >= world.requests.length && world.requests.length > 0);
+    assert.equal((await stateNow()).spentAt?.length, spent);
+  });
+}
+
+for (const spentAt of [{ 0: 1 }, 'text', 5, null, ['text', null]]) {
+  test(`stored times that are ${JSON.stringify(spentAt)} do not make a run fail`, async () => {
+    await afterRace();
+    await cache.set('f1:refresh:state:v1', { ...(await stateNow()), spentAt }, 86_400);
+    resetBackgroundBudget({ isRestart: true });
+    publishRound2();
+    await nextRun();
+    assert.deepEqual(coreRounds(), [['2']]);
+    assert.ok((await stateNow()).spentAt?.every((time) => typeof time === 'number'));
+  });
+}
+
 test('a batch is not sent when the budget ends inside it', async () => {
   await afterRace();
   publishRound2();
@@ -1331,6 +1597,22 @@ describe('with Redis', () => {
     redis.commands.length = 0;
     await nextRun();
     assert.ok(redis.commands.length <= 3, redis.commands.join('\n'));
+  });
+
+  test('the spent requests cost one command, and only when requests were sent', async () => {
+    const saves = () => redis.count('SET f1:refresh:state');
+    await afterRace();
+    publishRound2();
+    world.siteStatus = 503;
+    redis.commands.length = 0;
+    await nextRun();
+    assert.equal(saves(), 1);
+
+    world.siteStatus = 200;
+    await betweenRaces();
+    redis.commands.length = 0;
+    await nextRun();
+    assert.deepEqual([world.requests.length, saves()], [0, 0]);
   });
 
   test('Redis that could not be reached at the start holds the refresh up only until it is back', async () => {

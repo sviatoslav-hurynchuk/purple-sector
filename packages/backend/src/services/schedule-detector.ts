@@ -198,16 +198,24 @@ function parseGmtOffsetToMinutes(offsetStr?: string): number {
 
 // ── Last known corrections ───────────────────────────────────────────────────
 
+/** With the start in the OpenF1 timetable at that time. A notice from race control is only about that start. */
+type KnownOverride = SessionScheduleOverride & { timetableStart?: string };
+
+const withoutStart = ({ timetableStart: _, ...override }: KnownOverride): SessionScheduleOverride => override;
+
 /**
  * What OpenF1 last said about each race, used while it does not answer, for example during live sessions. Also in
  * Redis for the time after a restart, but read there only after a failure and written only after a change.
  */
-const knownOverrides = new Map<string, SessionScheduleOverride[]>();
+const knownOverrides = new Map<string, KnownOverride[]>();
+/** Keys whose last change did not reach Redis. The next look has to write it, or a restart brings the old value back. */
+const unsavedKeys = new Set<string>();
 const knownKey = (race: Race) => `f1:schedule:overrides:known:v1:${race.season}:${race.round}`;
 
 /** For tests. */
 export function forgetKnownOverrides(): void {
   knownOverrides.clear();
+  unsavedKeys.clear();
 }
 
 function startOf({ date, time = '12:00:00Z' }: F1Session): number {
@@ -215,13 +223,16 @@ function startOf({ date, time = '12:00:00Z' }: F1Session): number {
 }
 
 /** Without corrections of a start that Jolpica has changed since. */
-async function readKnownOverrides(race: Race): Promise<SessionScheduleOverride[]> {
+async function readKnownOverrides(race: Race): Promise<KnownOverride[]> {
   const key = knownKey(race);
   let known = knownOverrides.get(key);
   if (!known) {
     // Also in a fresh run: older is better than nothing
-    known = (await allowOlderValues(() => cache.get<SessionScheduleOverride[]>(key))) ?? [];
-    knownOverrides.set(key, known);
+    const askedAt = Date.now();
+    const stored = await allowOlderValues(() => cache.get<KnownOverride[]>(key));
+    known = stored ?? [];
+    // Without an answer from Redis nothing is known, so the next look asks again
+    if (stored || cache.isConnected(askedAt)) knownOverrides.set(key, known);
   }
   return known.flatMap((override) => {
     const target = SESSION_TARGETS.find(({ code }) => code === override.sessionCode);
@@ -232,22 +243,29 @@ async function readKnownOverrides(race: Race): Promise<SessionScheduleOverride[]
   });
 }
 
-async function rememberOverrides(race: Race, overrides: SessionScheduleOverride[]): Promise<void> {
+async function rememberOverrides(race: Race, overrides: KnownOverride[]): Promise<void> {
   const key = knownKey(race);
   const raceOverride = overrides.find(({ sessionCode }) => sessionCode === 'RACE');
   const revised = raceOverride ? startOf({ date: raceOverride.revisedDate, time: raceOverride.revisedTime }) : 0;
   // A few hours after the start the race is over and nobody needs its start any more
   const secondsLeft = Math.ceil((Math.max(startOf(race), revised || 0) + 4 * 3_600_000 - Date.now()) / 1000);
-  if (!(secondsLeft > 0)) return void knownOverrides.delete(key);
+  if (!(secondsLeft > 0)) {
+    knownOverrides.delete(key);
+    unsavedKeys.delete(key);
+    return;
+  }
 
   const before = knownOverrides.get(key);
   // Without what is different in every look
-  const content = (list: SessionScheduleOverride[]) =>
+  const content = (list: KnownOverride[]) =>
     JSON.stringify(list.map(({ lastUpdated: _, isCompleted: __, ...rest }) => rest));
-  if (before && content(before) === content(overrides)) return;
+  if (before && content(before) === content(overrides) && !unsavedKeys.has(key)) return;
   knownOverrides.set(key, overrides);
+  const startedAt = Date.now();
   if (overrides.length > 0) await cache.set(key, overrides, secondsLeft);
   else await cache.del(key);
+  if (cache.isConnected(startedAt)) unsavedKeys.delete(key);
+  else unsavedKeys.add(key);
 }
 
 /**
@@ -277,9 +295,10 @@ export async function detectScheduleOverrides(
     return cached;
   }
 
-  const store = async (overrides: SessionScheduleOverride[]) => {
+  const store = async (known: KnownOverride[]) => {
+    const overrides = known.map(withoutStart);
     await cache.set(cacheKey, overrides, ttl);
-    await rememberOverrides(race, overrides);
+    await rememberOverrides(race, known);
     return overrides;
   };
 
@@ -322,7 +341,7 @@ export async function detectScheduleOverrides(
 
     if (meetingSessions.length === 0) return await store([]);
 
-    const overrides: SessionScheduleOverride[] = [];
+    const overrides: KnownOverride[] = [];
     const pad = (n: number) => n.toString().padStart(2, '0');
 
     // 3. Inspect each session in the race schedule
@@ -415,7 +434,8 @@ export async function detectScheduleOverrides(
       } catch {
         // The timetable has answered. Only what race control said before is not in it.
         const known = (await readKnownOverrides(race)).find(({ sessionCode }) => sessionCode === target.code);
-        if (known?.lastNotice && !matchedOpenF1.is_cancelled) {
+        const isSameStart = Date.parse(known?.timetableStart ?? '') === Date.parse(matchedOpenF1.date_start);
+        if (known?.lastNotice && isSameStart && !matchedOpenF1.is_cancelled) {
           overrides.push(known);
           continue;
         }
@@ -453,6 +473,7 @@ export async function detectScheduleOverrides(
           lastNotice,
           lastUpdated: new Date().toISOString(),
           isCompleted,
+          timetableStart: matchedOpenF1.date_start,
         });
       }
     }
@@ -460,7 +481,7 @@ export async function detectScheduleOverrides(
     return await store(overrides);
   } catch (err) {
     console.warn('[ScheduleDetector] Error detecting schedule overrides:', err instanceof Error ? err.message : err);
-    const known = await readKnownOverrides(race);
+    const known = (await readKnownOverrides(race)).map(withoutStart);
     await cache.set(cacheKey, known, ttl);
     return known;
   }

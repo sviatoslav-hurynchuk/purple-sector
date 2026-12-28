@@ -105,6 +105,65 @@ test('a correction of another start time is not used', async () => {
   assert.equal(await startAfterAWhile({ ...race, time: '16:00:00Z' }), '16:00:00Z');
 });
 
+test('a notice from race control does not replace a timetable that is newer than the notice', async () => {
+  sessions = [session('2027-05-09T13:00:00Z')];
+  raceControl = [{ message: 'START DELAYED - ESTIMATED START TIME 15:15' }];
+  assert.equal(await startAfterAWhile(), '15:15:00Z');
+  raceControl = 'fails';
+  // The same moment in another form is no change
+  sessions = [session('2027-05-09T13:00:00+00:00')];
+  assert.equal(await startAfterAWhile(), '15:15:00Z');
+  forgetKnownOverrides(); // A restart
+  assert.equal(await startAfterAWhile(), '15:15:00Z');
+  sessions = [session('2027-05-09T17:00:00Z')];
+  assert.equal(await startAfterAWhile(), '17:00:00Z');
+});
+
+test('the answer does not say from which timetable a notice is', async () => {
+  raceControl = [{ message: 'START DELAYED - ESTIMATED START TIME 15:15' }];
+  const { scheduleOverrides: first } = await enrichRaceWithScheduleOverrides(race);
+  const fields = Object.keys(first![0]).sort();
+  for (const failure of [() => (raceControl = 'fails'), () => (sessions = 'fails')]) {
+    failure();
+    mock.timers.tick(6 * MINUTE);
+    const { scheduleOverrides: later } = await enrichRaceWithScheduleOverrides(race);
+    assert.deepEqual(Object.keys(later![0]).sort(), fields);
+  }
+});
+
+test('a correction that Redis could not give is used as soon as Redis answers', async () => {
+  await startAfterAWhile();
+  forgetKnownOverrides(); // A restart
+  await cache.flush('f1:schedule:overrides:v2:*');
+  sessions = 'fails';
+  redis.mode = 'offline';
+  assert.equal(await startAfterAWhile(), '13:00:00Z');
+  redis.mode = 'ok';
+  assert.equal(await startAfterAWhile(), '14:30:00Z');
+});
+
+for (const [name, duringTheAnswer] of [
+  ['before', 'ok'],
+  ['until after', 'offline'],
+] as const) {
+  test(`an answer without corrections deletes the stored one when Redis was away ${name} it`, async () => {
+    await startAfterAWhile();
+    forgetKnownOverrides(); // A restart
+    sessions = 'fails';
+    redis.mode = 'offline';
+    await startAfterAWhile();
+    redis.mode = duringTheAnswer;
+    sessions = [];
+    assert.equal(await startAfterAWhile(), '13:00:00Z');
+    redis.mode = 'ok';
+    await startAfterAWhile();
+    forgetKnownOverrides(); // Another restart
+    sessions = 'fails';
+    assert.equal(await startAfterAWhile(), '13:00:00Z');
+  });
+}
+
+// Last, because the clock only moves forward
 test('a known correction costs one Redis command, and none once the race is over', async () => {
   const known = () => redis.commands.filter((command) => command.includes('overrides:known')).length;
   for (let look = 0; look < 10; look++) await startAfterAWhile();

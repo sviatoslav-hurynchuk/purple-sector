@@ -7,31 +7,18 @@ import type {
   Race,
   QualifyingResultEntry,
 } from '../types/f1';
-import { allParts, freshSince } from './background';
+import { freshSince } from './background';
 import {
   getRaceSchedule,
+  getSeasonQualifying,
   getSeasonResults,
-  jolpicaFetch,
   cachedFetch,
   TTL,
   isRaceWeekend,
   getCurrentSeason,
-  RaceResultEntry,
+  type RaceResultEntry,
+  type SeasonLists,
 } from './jolpica';
-
-// ── Jolpica Paginated Response Types ─────────────────────────────────────────
-
-interface JolpicaQualyResponse {
-  MRData: {
-    total: string;
-    limit: string;
-    offset: string;
-    RaceTable: {
-      season: string;
-      Races: Array<Race & { QualifyingResults?: QualifyingResultEntry[] }>;
-    };
-  };
-}
 
 // ── Timing & Status Helpers ──────────────────────────────────────────────────
 
@@ -79,10 +66,11 @@ export function isFinishedStatus(status?: string): boolean {
  * - Podiums, wins, fastest laps, and best grid / race finishes
  * - Round-by-round breakdown with circuits, dates, lap times, and finishing statuses
  *
- * Results are cached in Redis under `f1:h2h:season:${season}:v1`.
+ * Results are cached in Redis under `f1:h2h:season:${season}:v1`. Lists that are given are not loaded again.
  */
 export async function getSeasonHeadToHead(
-  season: string | number
+  season: string | number,
+  lists?: SeasonLists
 ): Promise<SeasonHeadToHeadResponse> {
   const s = String(season);
   const cacheKey = `f1:h2h:season:${s}:v1`;
@@ -106,7 +94,7 @@ export async function getSeasonHeadToHead(
       }
 
       // 2. Fetch all season race results
-      const allResultRaces = await getSeasonResults(s);
+      const allResultRaces = lists?.results ?? (await getSeasonResults(s));
 
       // Merge race results by round
       const resultsByRound = new Map<number, RaceResultEntry[]>();
@@ -119,29 +107,8 @@ export async function getSeasonHeadToHead(
         resultsByRound.set(rNum, existing);
       }
 
-      // 3. Fetch all season qualifying results via paginated Jolpica requests
-      const firstQualyPage = await jolpicaFetch<JolpicaQualyResponse>(
-        `/${s}/qualifying?limit=100&offset=0`
-      );
-      const totalQualy = parseInt(firstQualyPage.MRData.total, 10) || 0;
-      const allQualyRaces = [...(firstQualyPage.MRData.RaceTable.Races || [])];
-
-      if (totalQualy > 100) {
-        const remainingPages = Math.ceil((totalQualy - 100) / 100);
-        const pagePromises: Promise<JolpicaQualyResponse>[] = [];
-        for (let i = 1; i <= remainingPages; i++) {
-          const offset = i * 100;
-          pagePromises.push(
-            jolpicaFetch<JolpicaQualyResponse>(`/${s}/qualifying?limit=100&offset=${offset}`)
-          );
-        }
-        const pages = await allParts(pagePromises);
-        for (const p of pages) {
-          if (p.MRData.RaceTable.Races) {
-            allQualyRaces.push(...p.MRData.RaceTable.Races);
-          }
-        }
-      }
+      // 3. Fetch all season qualifying results
+      const allQualyRaces = lists?.qualifying ?? (await getSeasonQualifying(s));
 
       // Merge qualifying results by round
       const qualyByRound = new Map<number, QualifyingResultEntry[]>();

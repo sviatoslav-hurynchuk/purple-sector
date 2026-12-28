@@ -25,6 +25,7 @@ import {
   isRaceWeekend,
   getCurrentSeason,
   RaceResultEntry,
+  type SeasonLists,
 } from './jolpica';
 
 // ── Status Classification Helpers ────────────────────────────────────────────
@@ -176,10 +177,11 @@ export const CATEGORY_LABELS: Record<ReliabilityCategory, string> = {
  * computes team & driver bulletproof reliability ratings, builds the
  * full season attrition matrix, and identifies chaotic attrition rounds.
  *
- * Caches in Redis/In-memory with dynamic TTL.
+ * Caches in Redis/In-memory with dynamic TTL. Lists that are given are not loaded again.
  */
 export async function getSeasonReliability(
-  season: string | number
+  season: string | number,
+  lists?: Pick<SeasonLists, 'results'>
 ): Promise<SeasonReliabilityResponse> {
   const s = String(season);
   const cacheKey = `f1:reliability:season:${s}:v2`;
@@ -203,7 +205,7 @@ export async function getSeasonReliability(
       }
 
       // 2. Fetch all season race results
-      const allResultRaces = await getSeasonResults(s);
+      const allResultRaces = lists?.results ?? (await getSeasonResults(s));
 
       // 3. Group results by round and extract completed round numbers
       const resultsByRound = new Map<number, RaceResultEntry[]>();

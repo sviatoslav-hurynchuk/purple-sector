@@ -17,6 +17,8 @@ import {
 import { getAudioTranscript } from '../services/transcription';
 import { CACHE_TTL, F1_HISTORICAL_BOUNDS, parseTeamRadioUrl } from '../constants';
 import { setCacheHeaders, isStrict, sendIncomplete } from '../utils/http';
+import { getMaxSupportedSeason } from '../utils/season';
+import { isValidSeason, parseRound, parseSessionKey } from '../utils/validation';
 
 const router: Router = Router();
 
@@ -43,6 +45,21 @@ export function readRaceSession(season: string, round: string) {
   );
 }
 
+/** Answers a malformed season or round with 400 and returns false. */
+function isValidAddress(res: Response, season: string, round?: string): boolean {
+  if (!isValidSeason(season)) {
+    res.status(400).json({
+      error: `Invalid season: ${season}. Season must be a 4-digit year between ${F1_HISTORICAL_BOUNDS.FIRST_SEASON} and ${getMaxSupportedSeason()}.`,
+    });
+    return false;
+  }
+  if (!parseRound(round).isValid) {
+    res.status(400).json({ error: 'Invalid round parameter. Must be a positive integer.' });
+    return false;
+  }
+  return true;
+}
+
 /** Time for the CDN to start answering. The download itself takes as long as the listener's connection needs. */
 const AUDIO_PROXY_TIMEOUT_MS = 10_000;
 
@@ -58,9 +75,9 @@ const AUDIO_PROXY_TIMEOUT_MS = 10_000;
 const handleRaceSession = async (req: Request, res: Response): Promise<void> => {
   try {
     const { season, round } = req.params;
-    const year = parseInt(season, 10);
+    if (!isValidAddress(res, season, round)) return;
 
-    if (isNaN(year) || year < F1_HISTORICAL_BOUNDS.OPENF1_FIRST_SEASON) {
+    if (Number(season) < F1_HISTORICAL_BOUNDS.OPENF1_FIRST_SEASON) {
       res.status(404).json({
         error: `OpenF1 telemetry is only available for ${F1_HISTORICAL_BOUNDS.OPENF1_FIRST_SEASON}+ seasons (requested season: ${season}).`,
       });
@@ -103,6 +120,7 @@ router.get('/session/:season/:round', handleRaceSession);
 router.get('/race/:season/:round/highlights', async (req: Request, res: Response) => {
   try {
     const { season, round } = req.params;
+    if (!isValidAddress(res, season, round)) return;
     const data = await getRaceHighlights(season, round);
 
     if (!data) {
@@ -154,9 +172,10 @@ router.get('/radio/transcript', async (req: Request, res: Response) => {
 router.get('/sessions/:year', async (req: Request, res: Response) => {
   try {
     const { year } = req.params;
-    const yNum = parseInt(year, 10);
+    if (!isValidAddress(res, year)) return;
+    const yNum = Number(year);
 
-    if (isNaN(yNum) || yNum < F1_HISTORICAL_BOUNDS.OPENF1_FIRST_SEASON) {
+    if (yNum < F1_HISTORICAL_BOUNDS.OPENF1_FIRST_SEASON) {
       res.status(404).json({
         error: `OpenF1 sessions are only available from ${F1_HISTORICAL_BOUNDS.OPENF1_FIRST_SEASON} onwards.`,
       });
@@ -190,9 +209,9 @@ router.get('/sessions/:year', async (req: Request, res: Response) => {
 router.get('/drivers/:sessionKey', async (req: Request, res: Response) => {
   try {
     const { sessionKey } = req.params;
-    const sKey = parseInt(sessionKey, 10);
+    const sKey = parseSessionKey(sessionKey);
 
-    if (isNaN(sKey)) {
+    if (sKey === undefined) {
       res.status(400).json({ error: `Invalid sessionKey: ${sessionKey}` });
       return;
     }
@@ -220,9 +239,9 @@ router.get('/drivers/:sessionKey', async (req: Request, res: Response) => {
 router.get('/stints/:sessionKey', async (req: Request, res: Response) => {
   try {
     const { sessionKey } = req.params;
-    const sKey = parseInt(sessionKey, 10);
+    const sKey = parseSessionKey(sessionKey);
 
-    if (isNaN(sKey)) {
+    if (sKey === undefined) {
       res.status(400).json({ error: `Invalid sessionKey: ${sessionKey}` });
       return;
     }
@@ -250,9 +269,9 @@ router.get('/stints/:sessionKey', async (req: Request, res: Response) => {
 router.get('/weather/:sessionKey', async (req: Request, res: Response) => {
   try {
     const { sessionKey } = req.params;
-    const sKey = parseInt(sessionKey, 10);
+    const sKey = parseSessionKey(sessionKey);
 
-    if (isNaN(sKey)) {
+    if (sKey === undefined) {
       res.status(400).json({ error: `Invalid sessionKey: ${sessionKey}` });
       return;
     }
@@ -280,9 +299,9 @@ router.get('/weather/:sessionKey', async (req: Request, res: Response) => {
 router.get('/race_control/:sessionKey', async (req: Request, res: Response) => {
   try {
     const { sessionKey } = req.params;
-    const sKey = parseInt(sessionKey, 10);
+    const sKey = parseSessionKey(sessionKey);
 
-    if (isNaN(sKey)) {
+    if (sKey === undefined) {
       res.status(400).json({ error: `Invalid sessionKey: ${sessionKey}` });
       return;
     }

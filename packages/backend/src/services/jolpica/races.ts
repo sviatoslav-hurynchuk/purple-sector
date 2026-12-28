@@ -150,14 +150,25 @@ export function getSeasonResults(season: string): Promise<RaceResult[]> {
   const flight = inFlightKey(season);
   const existing = inFlightSeasonResults.get(flight);
   if (existing) return existing;
-  const promise = fetchSeasonResults(season).finally(() => inFlightSeasonResults.delete(flight));
+  const promise = fetchSeasonList(season, 'results').finally(() => inFlightSeasonResults.delete(flight));
   inFlightSeasonResults.set(flight, promise);
   return promise;
 }
 
-async function fetchSeasonResults(season: string): Promise<RaceResult[]> {
+/** All qualifying results of a season, in the same form. */
+export function getSeasonQualifying(season: string): Promise<RaceResult[]> {
+  return fetchSeasonList(season, 'qualifying');
+}
+
+/** For callers that have loaded the lists already, for example to check them first. */
+export interface SeasonLists {
+  results: RaceResult[];
+  qualifying: RaceResult[];
+}
+
+async function fetchSeasonList(season: string, path: 'results' | 'qualifying'): Promise<RaceResult[]> {
   const fetchPage = (page: number) =>
-    jolpicaFetch<JolpicaRaceResultsResponse>(`/${season}/results?limit=100&offset=${page * 100}`);
+    jolpicaFetch<JolpicaRaceResultsResponse>(`/${season}/${path}?limit=100&offset=${page * 100}`);
   const first = await fetchPage(0);
   const pageCount = Math.ceil((parseInt(first.MRData.total, 10) || 0) / 100);
   const others = await allParts(Array.from({ length: Math.max(pageCount - 1, 0) }, (_, i) => fetchPage(i + 1)));

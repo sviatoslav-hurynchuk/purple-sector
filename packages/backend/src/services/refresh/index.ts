@@ -1,16 +1,19 @@
 import { getCurrentSeason } from '../../utils/season';
-import { BackgroundPausedError, runInBackground, takeOverBackgroundRequests } from '../background';
+import { backgroundRequestCount, BackgroundPausedError, runInBackground, takeOverBackgroundRequests } from '../background';
 import { cache, isRedisMissing } from '../cache';
 import { detect } from './detection';
 import { logFailure } from './failure';
+import { SeasonListsBehindError } from './season-lists';
 import { isSiteConfigured, siteVersion } from './site';
 import {
   areProfilesDue,
   hasNewDetails,
+  isCoreWaiting,
   planCore,
   refreshCore,
   refreshDetails,
   refreshProfiles,
+  rememberFailedCore,
   rememberFailedDetails,
   rememberSessions,
 } from './stages';
@@ -68,6 +71,12 @@ async function askSite(): Promise<string | undefined> {
   }
 }
 
+/** The state as far as the run has come. */
+interface Progress {
+  state: RefreshState;
+  save: (next: RefreshState) => Promise<void>;
+}
+
 async function refresh(now: number): Promise<void> {
   const stored = await loadStoredState();
   if (!stored) {
@@ -75,19 +84,36 @@ async function refresh(now: number): Promise<void> {
     return;
   }
   takeOverBackgroundRequests(stored.spentAt);
-  let state = stored;
-  const save = async (next: RefreshState) => {
-    state = next;
-    await saveState(next);
+  let requestsSaved = backgroundRequestCount();
+  const progress: Progress = {
+    state: stored,
+    save: async (next) => {
+      progress.state = next;
+      requestsSaved = backgroundRequestCount();
+      await saveState(next);
+    },
   };
+  try {
+    await runStages(progress, now);
+  } finally {
+    // Every save holds the spent requests. Those after the last one would be forgotten by a restart.
+    if (backgroundRequestCount() !== requestsSaved) await progress.save(progress.state);
+  }
+}
 
+async function runStages(progress: Progress, now: number): Promise<void> {
+  const { save } = progress;
   const season = getCurrentSeason();
-  const findings = await detect(state, season, now);
-  const rounds = planCore(state, findings, now);
+  const findings = await detect(progress.state, season, now);
+  const planned = planCore(progress.state, findings, now);
+  const isWaiting = planned !== null && isCoreWaiting(progress.state, findings, now);
+  const rounds = isWaiting ? null : planned;
+  const haveStandingsChanged = findings.standings && findings.standings.hash !== progress.state.standings;
+  const canRenewProfiles = () => !(isWaiting && haveStandingsChanged) && areProfilesDue(progress.state, now);
   const hasWork =
     rounds !== null ||
-    findings.details.some((found) => hasNewDetails(state, found, season)) ||
-    areProfilesDue(state, now);
+    findings.details.some((found) => hasNewDetails(progress.state, found, season)) ||
+    canRenewProfiles();
   // Warming needs the version too, and asks for it itself after a run without work
   const version = hasWork ? await askSite() : undefined;
   // Nothing is remembered, so the next run finds the same work
@@ -98,28 +124,30 @@ async function refresh(now: number): Promise<void> {
       let hasCoreFailed = false;
       if (rounds) {
         try {
-          await save(await refreshCore(state, findings, season, rounds, now));
+          await save(await refreshCore(progress.state, findings, season, rounds, now));
         } catch (err) {
           hasCoreFailed = true;
           logFailure('Core stage', err);
+          if (!(err instanceof SeasonListsBehindError)) await save(rememberFailedCore(progress.state, findings, now));
         }
-      } else if (findings.sessions.length > 0) {
-        await save(rememberSessions(state, findings, now));
+      } else if (findings.sessions.length > 0 && !isWaiting) {
+        // Not while the core stage waits: sessions noted as checked would hide its reason until the next day
+        await save(rememberSessions(progress.state, findings, now));
       }
 
       for (const found of findings.details) {
         try {
-          await save(await refreshDetails(state, found, season, now));
+          await save(await refreshDetails(progress.state, found, season, now));
         } catch (err) {
           logFailure(`Details of round ${found.round}`, err);
-          await save(rememberFailedDetails(state, found.round, season, now));
+          await save(rememberFailedDetails(progress.state, found.round, season, now));
         }
       }
 
       // Profiles show the standings, so they follow a successful core stage
-      if (!hasCoreFailed && areProfilesDue(state, now)) {
+      if (!hasCoreFailed && canRenewProfiles()) {
         try {
-          await refreshProfiles(state, now, save);
+          await refreshProfiles(progress.state, now, save);
         } catch (err) {
           logFailure('Profiles', err);
         }
@@ -129,6 +157,6 @@ async function refresh(now: number): Promise<void> {
   );
   // Outside of the fresh context, because copies are good enough. A run with new core data has done enough already.
   if (rounds) return;
-  const warmed = await warmStep(state, now, version);
-  if (warmed !== state) await save(warmed);
+  const warmed = await warmStep(progress.state, now, version);
+  if (warmed !== progress.state) await save(warmed);
 }

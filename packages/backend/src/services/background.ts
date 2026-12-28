@@ -157,12 +157,16 @@ export function spentBackgroundRequests(): number[] {
   return spentAt.filter((time) => time > Date.now() - WINDOW_MS);
 }
 
-/** Counts the requests that the process before this one has sent. Only the first call does something. */
-export function takeOverBackgroundRequests(stored: number[] = []): void {
+/**
+ * Counts the requests that the process before this one has sent. Only the first call does something. The stored value
+ * comes from outside, and an unreadable one must not stop every run.
+ */
+export function takeOverBackgroundRequests(stored: unknown): void {
   if (isBudgetTakenOver) return;
   isBudgetTakenOver = true;
   const now = Date.now();
-  spentAt = [...stored.map((time) => Math.min(time, now)), ...spentAt];
+  const times = Array.isArray(stored) ? stored.filter((time): time is number => Number.isFinite(time)) : [];
+  spentAt = [...times.map((time) => Math.min(time, now)), ...spentAt];
 }
 
 /** Requests that background work may still send, for work that has to leave some to more urgent work. */

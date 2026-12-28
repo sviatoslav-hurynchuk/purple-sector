@@ -609,6 +609,8 @@ function canStillGetData(raceStart: string): boolean {
 /** By the schedule, because OpenF1 may not list the race yet. */
 async function isRecentRace(season: string | number, round: string | number): Promise<boolean> {
   const year = Number(season);
+  // Without numbers there is no such race
+  if (Number.isNaN(year) || Number.isNaN(Number(round))) return false;
   // Spares a request for every finished season
   if (year < new Date(Date.now() - LATE_DATA_WINDOW_MS).getUTCFullYear()) return false;
   const race = (await getRaceSchedule(year)).find((r) => Number(r.round) === Number(round));

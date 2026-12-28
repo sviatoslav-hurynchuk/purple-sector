@@ -35,3 +35,8 @@ export function parseRound(raw: unknown): { isValid: boolean; value?: string } {
 export function isValidId(id: string | undefined): id is string {
   return !!id && /^[a-z0-9_-]{1,64}$/i.test(id.trim());
 }
+
+/** Reads an OpenF1 session key from the address, or undefined when it is not a plain number. */
+export function parseSessionKey(raw: string): number | undefined {
+  return /^\d+$/.test(raw.trim()) ? Number(raw) : undefined;
+}

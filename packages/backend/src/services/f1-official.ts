@@ -2,6 +2,7 @@ import { cache } from './cache';
 import { allowOlderValues, freshSince, guardWrite } from './background';
 import { isRaceWeekend } from '../utils/season';
 import type { OfficialDriverStats } from '../types/f1';
+import { CACHE_TTL } from '../constants/cache';
 import { DEFAULT_URLS } from '../constants/urls';
 
 const DRIVER_SLUG_MAP: Record<string, string> = {
@@ -37,19 +38,9 @@ const DRIVER_SLUG_MAP: Record<string, string> = {
   doohan: 'jack-doohan',
 };
 
-const ACTIVE_GRID_DRIVERS = new Set([
-  'antonelli', 'russell', 'hamilton', 'leclerc', 'verstappen', 'max_verstappen',
-  'hadjar', 'norris', 'piastri', 'alonso', 'stroll', 'gasly', 'colapinto',
-  'albon', 'sainz', 'carlos_sainz', 'bearman', 'ocon', 'hulkenberg',
-  'bortoleto', 'lawson', 'lindblad', 'arvid_lindblad', 'bottas', 'perez'
-]);
-
-function getOfficialDriverTTL(driverId: string): number {
-  const isActive = ACTIVE_GRID_DRIVERS.has(driverId.trim().toLowerCase());
-  if (!isActive) {
-    return 30 * 86400; // 30 days for retired/historical drivers
-  }
-  return isRaceWeekend() ? 1800 : 12 * 3600; // 30 mins on race weekends vs 12 hours mid-week
+function getOfficialDriverTTL(isCurrent: boolean): number {
+  if (!isCurrent) return CACHE_TTL.THIRTY_DAYS;
+  return isRaceWeekend() ? 1800 : CACHE_TTL.TWELVE_HOURS;
 }
 
 async function fetchWithRetry(
@@ -91,8 +82,13 @@ export async function earlierCopy<T>(cacheKey: string): Promise<T | null> {
 
 /**
  * Scrapes and caches live official driver statistics directly from formula1.com/en/drivers/{slug}.
+ * The caller knows from its own data whether the driver races this season.
  */
-export async function getOfficialF1DriverStats(driverId: string, givenName?: string): Promise<OfficialDriverStats | null> {
+export async function getOfficialF1DriverStats(
+  driverId: string,
+  givenName: string | undefined,
+  isCurrent: boolean
+): Promise<OfficialDriverStats | null> {
   const key = driverId.trim().toLowerCase();
 
   // Guard against ambiguous bare surname IDs colliding with current active grid drivers
@@ -108,7 +104,13 @@ export async function getOfficialF1DriverStats(driverId: string, givenName?: str
   if (key === 'piquet' && (!first || (!first.includes('nelsinho') && !first.includes('junior')))) return null;
 
   const slug = DRIVER_SLUG_MAP[key] ?? (key === 'verstappen' && first.includes('max') ? 'max-verstappen' : key.replace(/_/g, '-'));
-  const cacheKey = `f1:official:driver:v2:${slug}`;
+  const formerKey = `f1:official:driver:v2:${slug}`;
+  // An address of its own, because a fresh run takes what is kept for 30 days as final. A driver can join the grid
+  // while such a copy is stored.
+  const cacheKey = isCurrent ? `f1:official:driver:current:v1:${slug}` : formerKey;
+  const earlierStats = async () =>
+    (await earlierCopy<OfficialDriverStats>(cacheKey)) ??
+    (isCurrent ? allowOlderValues(() => cache.get<OfficialDriverStats>(formerKey)) : null);
 
   // Check cache first
   const cached = await cache.get<OfficialDriverStats>(cacheKey);
@@ -123,7 +125,7 @@ export async function getOfficialF1DriverStats(driverId: string, givenName?: str
       },
     });
 
-    if (!res.ok) return earlierCopy(cacheKey);
+    if (!res.ok) return earlierStats();
 
     const html = await res.text();
 
@@ -135,7 +137,7 @@ export async function getOfficialF1DriverStats(driverId: string, givenName?: str
     }
 
     // Former drivers are redirected to a results page, which has none of these fields
-    if (statsMap['Grands Prix Entered'] === undefined) return earlierCopy(cacheKey);
+    if (statsMap['Grands Prix Entered'] === undefined) return earlierStats();
 
     const parseIntSafe = (val?: string) => {
       if (!val) return 0;
@@ -183,11 +185,11 @@ export async function getOfficialF1DriverStats(driverId: string, givenName?: str
     };
 
     // Cache the result in Redis with adaptive TTL
-    await store(() => cache.set(cacheKey, stats, getOfficialDriverTTL(key)));
+    await store(() => cache.set(cacheKey, stats, getOfficialDriverTTL(isCurrent)));
     return stats;
   } catch (err) {
     console.warn(`[F1 Official] Failed to fetch official stats for ${slug}:`, err);
-    return earlierCopy(cacheKey);
+    return earlierStats();
   }
 }
 
